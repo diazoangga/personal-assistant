@@ -17,7 +17,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from .deps import get_daemon, get_store, require_auth
+from .deps import get_daemon, get_engine, get_store, require_auth
 from .models import DaemonStatus, HealthResponse
 
 router = APIRouter(prefix="/api", tags=["queries"], dependencies=[Depends(require_auth)])
@@ -113,10 +113,7 @@ async def research_runs(
 
 @router.get("/sessions")
 async def sessions(limit: int = Query(50, ge=1, le=500)) -> list[dict[str, Any]]:
-    return await get_store()._db.fetchall(
-        "SELECT * FROM conversation_sessions ORDER BY updated_at DESC LIMIT ?",
-        (limit,),
-    )
+    return await get_store().list_sessions(limit=limit)
 
 
 @router.get("/sessions/{session_id}/turns")
@@ -124,6 +121,32 @@ async def session_turns(
     session_id: str, limit: int = Query(200, ge=1, le=1000)
 ) -> list[dict[str, Any]]:
     return await get_store().get_conversation_history(session_id, limit=limit)
+
+
+@router.get("/sessions/{session_id}/trace")
+async def session_trace(
+    session_id: str, limit: int = Query(200, ge=1, le=1000)
+) -> list[dict[str, Any]]:
+    """Audit trail: which agent/tool/skill ran for this session, in order."""
+    return await get_store().get_session_trace(session_id, limit=limit)
+
+
+@router.get("/opportunities")
+async def opportunities(
+    status: Optional[str] = Query(None, description="filter: new | saved | dismissed"),
+) -> list[dict[str, Any]]:
+    return await get_engine().get_opportunities(status=status)
+
+
+@router.get("/digest")
+async def digest(date: Optional[str] = Query(None)) -> dict[str, Any]:
+    return await get_engine().build_digest(date=date)
+
+
+@router.get("/meta/review")
+async def meta_review(hours: int = Query(24, ge=1, le=720)) -> dict[str, Any]:
+    """Meta Agent performance/health report over the recent audit trail."""
+    return await get_engine().meta_review(hours=hours)
 
 
 @router.get("/activity")

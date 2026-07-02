@@ -54,7 +54,7 @@ class BrainstormingAgent:
             self.chat_llm = chat_llm
         else:
             model_name = brainstorm_config.get("model") or llm_config.get(
-                "meta_model", "google/gemma-4-26b-a4b-it:free"
+                "meta_model", "google/gemma-2-9b-it:free"
             )
             self.chat_llm = ChatOpenAI(
                 base_url=llm_config.get("base_url", "https://openrouter.ai/api/v1"),

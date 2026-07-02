@@ -164,6 +164,17 @@ class PersonalAssistantDaemon:
                         await self._run_ingest_cycle()
                         self._last_ingest = now
 
+                        # Let the Meta Agent orchestrate downstream synthesis
+                        # (e.g. refresh opportunities) now that an ingest/research
+                        # cycle has completed.
+                        if self.engine and hasattr(self.engine, "meta_tick"):
+                            try:
+                                actions = await self.engine.meta_tick()
+                                if actions:
+                                    self.logger.info(f"Meta Agent: {', '.join(actions)}")
+                            except Exception as e:
+                                self.logger.warning(f"Meta tick failed: {e}")
+
                     # Run connector checks (can be more frequent)
                     await self._check_connectors()
 

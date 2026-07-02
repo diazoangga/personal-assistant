@@ -19,7 +19,7 @@ services:
       - "-c"
       - "password_encryption=scram-sha-256"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_POSTGRESQL_USER:-pa_user}"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_POSTGRESQL_USER:-pa_user} -d ${DB_POSTGRESQL_DATABASE:-personal_assistant}"]
       interval: 10s
       timeout: 5s
       retries: 5

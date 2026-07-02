@@ -176,24 +176,41 @@ class KnowledgeBase:
                         "vector": query_vector,
                         "limit": k * 2,  # Get more for reranking
                         "with_payload": True,
+                        "with_vector": True,  # needed to reconstruct Chunk.embedding
                         "score_threshold": 0.5,
                     },
                 )
                 response.raise_for_status()
         except (httpx.ConnectError, httpx.TimeoutException):
-            logger.debug(f"Qdrant unavailable, returning empty search results")
+            logger.debug("Qdrant unavailable, returning empty search results")
             return []
-            results = response.json()["result"]
+
+        results = response.json()["result"]
 
         # Convert to Hits
         hits = []
         for r in results:
-            chunk = Chunk.from_dict(r["payload"], r["vector"])
+            chunk = Chunk.from_dict(r["payload"], r.get("vector") or [])
             hits.append(Hit(chunk=chunk, score=r["score"]))
 
         # Sort by score and return top k
         hits.sort(key=lambda h: h.score, reverse=True)
         return hits[:k]
+
+    async def delete(self, point_ids: list[str]) -> None:
+        """Delete points from the collection by ID. Best-effort: no-op if Qdrant down."""
+        if not point_ids:
+            return
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.post(
+                    f"{self._base_url}/collections/{self.collection_name}/points/delete",
+                    params={"wait": "true"},
+                    json={"points": point_ids},
+                )
+                response.raise_for_status()
+        except (httpx.ConnectError, httpx.TimeoutException) as e:
+            logger.warning(f"Qdrant delete skipped ({type(e).__name__}); points remain")
 
     async def prune(self, older_than_days: int) -> int:
         """

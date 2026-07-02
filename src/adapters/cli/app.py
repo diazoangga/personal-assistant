@@ -95,8 +95,8 @@ def _load_config() -> dict:
         "llm": {
             "provider": "openrouter",
             "base_url": os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-            "meta_model": os.getenv("OPENROUTER_META_MODEL", "google/gemma-4-26b-a4b-it:free"),
-            "reasoning_model": os.getenv("OPENROUTER_REASONING_MODEL", "google/gemma-4-26b-a4b-it:free"),
+            "meta_model": os.getenv("OPENROUTER_META_MODEL", "google/gemma-2-9b-it:free"),
+            "reasoning_model": os.getenv("OPENROUTER_REASONING_MODEL", "google/gemma-2-9b-it:free"),
             "embedding_model": os.getenv("OPENROUTER_EMBEDDING_MODEL", "qwen/qwen3-embedding-8b"),
             "rate_limit_per_minute": parse_int("OPENROUTER_RATE_LIMIT_PER_MINUTE", 60),
             "rate_limit_per_day": parse_int("OPENROUTER_RATE_LIMIT_PER_DAY", 1000),

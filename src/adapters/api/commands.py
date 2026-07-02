@@ -13,7 +13,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from . import hub as hub_mod
 from .deps import get_engine, get_hub, get_store, get_user, require_auth
@@ -135,3 +135,41 @@ async def feedback(req: FeedbackRequest) -> JobStarted:
 
     asyncio.create_task(hub_mod.run_text_job(hub, rec.job_id, "feedback", _do()))
     return JobStarted(job_id=rec.job_id, kind="feedback")
+
+
+@router.post("/opportunities/synthesize", response_model=JobStarted)
+async def synthesize_opportunities() -> JobStarted:
+    """Trigger the Opportunity Agent to generate a fresh batch (streamed job)."""
+    engine = get_engine()
+    hub = get_hub()
+    rec = hub.create("synthesize")
+
+    async def _do() -> str:
+        opps = await engine.synthesize_opportunities()
+        return f"Synthesized {len(opps)} opportunities."
+
+    asyncio.create_task(hub_mod.run_text_job(hub, rec.job_id, "synthesize", _do()))
+    return JobStarted(job_id=rec.job_id, kind="synthesize")
+
+
+@router.post("/opportunities/{opportunity_id}/{action}")
+async def update_opportunity(opportunity_id: str, action: str) -> dict:
+    """Mark an opportunity 'saved' or 'dismissed' (instant, no job)."""
+    if action not in {"save", "dismiss"}:
+        raise HTTPException(status_code=400, detail="action must be 'save' or 'dismiss'")
+    status = "saved" if action == "save" else "dismissed"
+    await get_engine().set_opportunity_status(opportunity_id, status)
+    return {"id": opportunity_id, "status": status}
+
+
+@router.delete("/sessions/{session_id}")
+async def delete_session(session_id: str) -> dict:
+    """Delete a session and its footprint from PostgreSQL and Qdrant."""
+    return await get_engine().delete_session(session_id)
+
+
+@router.post("/meta/tick")
+async def meta_tick() -> dict:
+    """Run one Meta Agent orchestration step (e.g. refresh opportunities)."""
+    actions = await get_engine().meta_tick()
+    return {"actions": actions}

@@ -1,6 +1,7 @@
 """Engine wrapper - integrates all components for CLI usage."""
 
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -24,6 +25,37 @@ def utcnow() -> datetime:
 logger = logging.getLogger(__name__)
 
 
+def _format_rag_context(retrieved: dict[str, list[dict[str, Any]]]) -> str:
+    """Render retrieved knowledge into a compact CONTEXT block for the prompt."""
+    lines: list[str] = []
+    entries = retrieved.get("entries") or []
+    concepts = retrieved.get("concepts") or []
+    citations = retrieved.get("citations") or []
+
+    if entries:
+        lines.append("Prior answers:")
+        for e in entries[:5]:
+            q = (e.get("question") or "").strip()
+            a = (e.get("answer") or "").strip().replace("\n", " ")
+            lines.append(f"- Q: {q}\n  A: {a[:400]}")
+    if concepts:
+        labels = ", ".join(
+            f"{c.get('label')} ({c.get('category')})" if c.get("category") else str(c.get("label"))
+            for c in concepts[:8]
+        )
+        lines.append(f"Known concepts: {labels}")
+    if citations:
+        lines.append("Relevant papers:")
+        for c in citations[:5]:
+            tldr = (c.get("tldr") or c.get("abstract") or "").strip().replace("\n", " ")
+            year = f" ({c.get('year')})" if c.get("year") else ""
+            lines.append(f"- {c.get('title')}{year}: {tldr[:200]}")
+
+    if not lines:
+        return ""
+    return "CONTEXT (retrieved from your knowledge base):\n" + "\n".join(lines)
+
+
 class PersonalAssistantEngine:
     """
     High-level engine wrapper that integrates all components.
@@ -44,6 +76,8 @@ class PersonalAssistantEngine:
         self._interest_agent: Optional[InterestAgent] = None
         self._brainstorming_agent: Optional[BrainstormingAgent] = None
         self._research_agent: Optional[Any] = None
+        self._opportunity_agent: Optional[Any] = None
+        self._meta_agent: Optional[Any] = None
         self._question_counter: dict[str, int] = {}
         self._question_batch_buffer: dict[str, list[str]] = {}
 
@@ -120,6 +154,29 @@ class PersonalAssistantEngine:
         )
         self._engine.register_agent("research", self._research_agent)
         logger.info("        ✓ Research Agent ready")
+
+        # Initialize Opportunity Agent (synthesizes proactive recommendations)
+        logger.info("      • Initializing Opportunity Agent...")
+        from .agents.opportunity import OpportunityAgent
+
+        self._opportunity_agent = OpportunityAgent(
+            store=self._knowledge_store, llm=self._llm, config=self.config
+        )
+        self._engine.register_agent("opportunity", self._opportunity_agent)
+        logger.info("        ✓ Opportunity Agent ready")
+
+        # Initialize Meta Agent (orchestrator + performance reviewer)
+        logger.info("      • Initializing Meta Agent...")
+        from .agents.supervisor import MetaAgent
+
+        self._meta_agent = MetaAgent(
+            store=self._knowledge_store,
+            llm=self._llm,
+            config=self.config,
+            opportunity_agent=self._opportunity_agent,
+        )
+        self._engine.register_agent("meta", self._meta_agent)
+        logger.info("        ✓ Meta Agent ready")
 
         logger.info("[6/6] Engine startup complete")
         logger.info("=" * 60)
@@ -201,11 +258,60 @@ class PersonalAssistantEngine:
         if not self._llm:
             raise RuntimeError("LLM not initialized")
 
-        response = await self._llm.chat(
-            messages=[{"role": "user", "content": query}],
-            model_role="meta",
+        # --- Retrieval-augmented generation -------------------------------
+        # Ground the answer in stored knowledge (prior answers, concepts,
+        # researched papers) instead of answering cold. Keyword RAG over the
+        # relational store works without Qdrant/embeddings.
+        context_block = ""
+        retrieved = {"entries": [], "concepts": [], "citations": []}
+        if self._knowledge_store:
+            try:
+                retrieved = await self._knowledge_store.retrieve_context(query, limit=5)
+            except Exception as e:
+                logger.warning(f"RAG retrieval failed, answering without context: {e}")
+            context_block = _format_rag_context(retrieved)
+
+        system_prompt = (
+            "You are a personal research assistant. Answer the user's question "
+            "clearly and concisely. When the CONTEXT below is relevant, ground your "
+            "answer in it and prefer it over guessing; if the context is empty or "
+            "irrelevant, answer from your own knowledge and say so briefly."
         )
-        answer = response.content
+        user_content = (
+            f"{context_block}\n\nQUESTION: {query}" if context_block else query
+        )
+
+        _t0 = time.monotonic()
+        try:
+            response = await self._llm.chat(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+                model_role="meta",
+            )
+            answer = response.content
+            _status, _detail = "ok", f"{len(answer)} chars"
+        except Exception as e:
+            answer = ""
+            _status, _detail = "error", str(e)[:200]
+            logger.error(f"ask LLM call failed: {e}")
+        finally:
+            if self._knowledge_store:
+                await self._knowledge_store.record_invocation(
+                    "agent", "ask",
+                    session_id=session_id,
+                    status=_status,
+                    detail=_detail,
+                    duration_ms=int((time.monotonic() - _t0) * 1000),
+                    metadata={
+                        "context_entries": len(retrieved["entries"]),
+                        "context_concepts": len(retrieved["concepts"]),
+                        "context_citations": len(retrieved["citations"]),
+                    },
+                )
+        if not answer:
+            raise RuntimeError(f"Answer generation failed: {_detail}")
         logger.debug(f"Query answered ({len(answer)} chars)")
 
         if self._knowledge_store:
@@ -229,14 +335,64 @@ class PersonalAssistantEngine:
             )
             logger.info(f"Stored knowledge entry: {entry_id} (quality={quality_score:.2f})")
 
+            # Best-effort semantic ingestion into Qdrant (never breaks the ask flow).
+            await self._ingest_to_vector_kb(
+                entry_id=entry_id,
+                text=f"Q: {query}\nA: {answer}",
+                topic=extracted_interests[0] if extracted_interests else "general",
+                quality=quality_score,
+            )
+
         return answer
+
+    async def _ingest_to_vector_kb(
+        self, entry_id: str, text: str, topic: str, quality: float
+    ) -> None:
+        """Embed text and upsert it into the Qdrant knowledge base.
+
+        Best-effort: any failure (Qdrant down, embedding error) is logged and
+        swallowed so the primary ask/answer path is never affected. This is the
+        ingestion hook that keeps the vector KB populated for semantic search.
+        """
+        if not self._kb or not self._llm:
+            return
+        try:
+            embeddings = await self._llm.embed([text])
+            if not embeddings or not embeddings[0]:
+                return
+            from .store.vector import Chunk
+
+            # Qdrant point IDs must be a uint64 or UUID string; derive a stable
+            # UUID from the entry_id so re-ingesting the same entry dedupes.
+            point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, entry_id))
+            chunk = Chunk(
+                id=point_id,
+                text=text,
+                embedding=embeddings[0],
+                source_url=None,
+                connector="knowledge_entry",
+                topic=topic,
+                ingested_at=datetime.utcnow().isoformat(),
+                quality=quality,
+            )
+            await self._kb.upsert([chunk])
+            logger.debug(f"Ingested knowledge entry {entry_id} into vector KB")
+        except Exception as e:
+            logger.warning(f"Vector KB ingestion skipped for {entry_id}: {e}")
 
     async def brainstorm(self, topic: str, user: str = "cli") -> str:
         """Start a brainstorming session."""
         assert self._brainstorming_agent is not None
         logger.info(f"Brainstorming topic: {topic}")
 
+        _t0 = time.monotonic()
         result = await self._brainstorming_agent.answer(topic, user_id=user)
+        if self._knowledge_store:
+            await self._knowledge_store.record_invocation(
+                "agent", "brainstorm", status="ok",
+                detail=f"{len(result.text)} chars",
+                duration_ms=int((time.monotonic() - _t0) * 1000),
+            )
         logger.debug(f"Brainstorming completed ({len(result.text)} chars)")
         return result.text
 
@@ -250,6 +406,7 @@ class PersonalAssistantEngine:
 
         logger.info(f"Researching topic: {topic} (depth={depth_str})")
 
+        _t0 = time.monotonic()
         result = await self._research_agent.research(
             topic,
             depth=depth_str,
@@ -260,8 +417,82 @@ class PersonalAssistantEngine:
             f"Research completed: {result.new_papers} new papers, "
             f"{result.new_concepts} concepts discovered.\n\n{result.summary}"
         )
+        if self._knowledge_store:
+            await self._knowledge_store.record_invocation(
+                "agent", "research", status="ok",
+                detail=f"topic={topic}; +{result.new_papers} papers, +{result.new_concepts} concepts",
+                duration_ms=int((time.monotonic() - _t0) * 1000),
+                metadata={"topic": topic, "depth": depth_str},
+            )
         logger.debug(f"Research completed ({len(summary)} chars)")
         return summary
+
+    # ----- Opportunity Agent --------------------------------------------
+
+    async def get_opportunities(self, status: str | None = None) -> list[dict[str, Any]]:
+        """List proactive recommendations (defaults to everything not dismissed)."""
+        assert self._opportunity_agent is not None
+        return await self._opportunity_agent.list_opportunities(status=status)
+
+    async def synthesize_opportunities(self) -> list[dict[str, Any]]:
+        """Generate a fresh batch of opportunities from the knowledge graph."""
+        assert self._opportunity_agent is not None
+        return await self._opportunity_agent.synthesize()
+
+    async def set_opportunity_status(self, opportunity_id: str, status: str) -> None:
+        assert self._opportunity_agent is not None
+        if status == "saved":
+            await self._opportunity_agent.save_opportunity(opportunity_id)
+        elif status == "dismissed":
+            await self._opportunity_agent.dismiss_opportunity(opportunity_id)
+        else:
+            await self._knowledge_store.set_opportunity_status(opportunity_id, status)
+
+    async def build_digest(self, date: str | None = None) -> dict[str, Any]:
+        """Build a daily insight digest."""
+        assert self._opportunity_agent is not None
+        digest = await self._opportunity_agent.build_digest(date=date)
+        return digest.to_dict()
+
+    # ----- Meta Agent ----------------------------------------------------
+
+    async def meta_review(self, hours: int = 24) -> dict[str, Any]:
+        """Run the Meta Agent's performance/health review."""
+        assert self._meta_agent is not None
+        report = await self._meta_agent.review(hours=hours)
+        return report.to_dict()
+
+    async def meta_tick(self) -> list[str]:
+        """Run one Meta Agent orchestration step. Returns actions taken."""
+        assert self._meta_agent is not None
+        return await self._meta_agent.tick()
+
+    async def get_session_trace(self, session_id: str) -> list[dict[str, Any]]:
+        """Return the agent/tool/skill audit trail for a session."""
+        assert self._knowledge_store is not None
+        return await self._knowledge_store.get_session_trace(session_id)
+
+    async def delete_session(self, session_id: str) -> dict[str, Any]:
+        """Delete a session everywhere: PostgreSQL rows + Qdrant vectors.
+
+        Returns a small summary of what was removed.
+        """
+        assert self._knowledge_store is not None
+        entry_ids = await self._knowledge_store.delete_session(session_id)
+
+        # Purge the corresponding vectors from Qdrant (best-effort). Point IDs are
+        # derived from entry_ids the same way as during ingestion.
+        purged = 0
+        if self._kb and entry_ids:
+            point_ids = [str(uuid.uuid5(uuid.NAMESPACE_URL, eid)) for eid in entry_ids]
+            await self._kb.delete(point_ids)
+            purged = len(point_ids)
+
+        logger.info(
+            f"Deleted session {session_id}: {len(entry_ids)} knowledge entries, "
+            f"{purged} vectors purged"
+        )
+        return {"session_id": session_id, "knowledge_entries_deleted": len(entry_ids)}
 
     async def ingest_github(self, user_github: str | None = None) -> dict[str, Any]:
         """Fetch GitHub activity."""

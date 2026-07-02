@@ -18,8 +18,8 @@ language = "en"
 [llm]
 provider = "openrouter"
 base_url = "https://openrouter.ai/api/v1"
-meta_model = "google/gemma-4-26b-a4b-it:free"
-reasoning_model = "google/gemma-4-26b-a4b-it:free"
+meta_model = "google/gemma-2-9b-it:free"
+reasoning_model = "google/gemma-2-9b-it:free"
 embedding_model = "qwen/qwen3-embedding-8b"
 rate_limit_per_minute = 60
 rate_limit_per_day = 1000

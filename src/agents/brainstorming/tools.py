@@ -57,12 +57,13 @@ class ToolDeps:
 
 
 def get_available_tools(deps: ToolDeps) -> list[StructuredTool]:
-    """Build the 9 capability tools bound to this turn's dependencies."""
+    """Build the capability tools bound to this turn's dependencies."""
     return [
         _build_web_search(deps),
         _build_search_knowledge_base(deps),
         _build_register_interest(deps),
         _build_show_research_graph(deps),
+        _build_query_concept_graph(deps),
         _build_register_knowledge(deps),
         _build_deep_research(deps),
         _build_research_documentation(deps),
@@ -273,6 +274,89 @@ def _build_show_research_graph(deps: ToolDeps) -> StructuredTool:
             "user's top interests if no topic is given)."
         ),
         args_schema=ShowGraphArgs,
+    )
+
+
+# ========== 4b. query_concept_graph ==========
+
+# Precise relation queries over the concept graph. Ported from the reposcribe
+# agent's query_graph pattern (find / neighbors / related), adapted to this
+# project's concept↔concept, concept↔interest, and concept↔paper edges.
+CONCEPT_RELATIONS = {"find", "neighbors", "related_interests", "related_papers"}
+
+
+class QueryConceptGraphArgs(BaseModel):
+    concept: str = Field(description="Concept label to look up, e.g. 'attention mechanism'")
+    relation: str = Field(
+        default="neighbors",
+        description=(
+            "Which relation to traverse: 'find' (match the concept), 'neighbors' "
+            "(directly connected concepts), 'related_interests' (interests linked to "
+            "it), or 'related_papers' (citations discussing it)."
+        ),
+    )
+
+
+def _build_query_concept_graph(deps: ToolDeps) -> StructuredTool:
+    async def _run(concept: str, relation: str = "neighbors") -> str:
+        logger.info(f"[Tool] Calling query_concept_graph (concept='{concept}', relation={relation})")
+        concept = (concept or "").strip()
+        if not concept:
+            return "A concept label is required."
+        if relation not in CONCEPT_RELATIONS:
+            relation = "neighbors"
+
+        matches = await deps.store.find_concepts_by_label(concept)
+        if not matches:
+            return f"No concept matching '{concept}' found in the knowledge graph yet."
+
+        if relation == "find":
+            return "Matched concepts:\n" + "\n".join(
+                f"- {m['label']} ({m.get('category', 'general')}): {m.get('description') or 'no description'}"
+                for m in matches
+            )
+
+        target = matches[0]
+        target_id, target_label = target["id"], target["label"]
+
+        if relation == "neighbors":
+            edges = await deps.store.get_concept_relationships(target_id)
+            if not edges:
+                return f"'{target_label}' has no connected concepts in the graph yet."
+            lines = []
+            for e in edges:
+                other = e["target_id"] if e["source_id"] == target_id else e["source_id"]
+                other_c = await deps.store.get_concept(other)
+                label = other_c["label"] if other_c else other
+                lines.append(f"- {target_label} --{e['relation_type']}--> {label}")
+            return f"Neighbors of '{target_label}' ({len(lines)}):\n" + "\n".join(lines)
+
+        if relation == "related_interests":
+            interests = await deps.store.get_linked_interests_for_concept(target_id)
+            if not interests:
+                return f"No interests are linked to '{target_label}' yet."
+            return f"Interests linked to '{target_label}':\n" + "\n".join(
+                f"- {i['label']} (strength={i.get('strength', 0):.2f})" for i in interests
+            )
+
+        # related_papers
+        papers = await deps.store.get_linked_citations_for_concept(target_id)
+        if not papers:
+            return f"No papers are linked to '{target_label}' yet."
+        return f"Papers discussing '{target_label}':\n" + "\n".join(
+            f"- {p.get('title', 'Untitled')} ({p.get('year') or 'n.d.'})" for p in papers
+        )
+
+    return StructuredTool.from_function(
+        coroutine=_run,
+        name="query_concept_graph",
+        description=(
+            "Precisely traverse the concept knowledge graph around a single concept: "
+            "find matches, list directly-connected concepts (neighbors), or pull the "
+            "interests/papers linked to it. Prefer this over show_research_graph when "
+            "you want targeted relations rather than a whole subgraph dump."
+        ),
+        args_schema=QueryConceptGraphArgs,
     )
 
 

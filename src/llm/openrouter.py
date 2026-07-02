@@ -51,8 +51,8 @@ class OpenRouterRuntime:
 
         # Model routing from settings
         self.role_models = {
-            "meta": llm_config.get("meta_model", "google/gemma-4-26b-a4b-it:free"),
-            "reasoning": llm_config.get("reasoning_model", "google/gemma-4-26b-a4b-it:free"),
+            "meta": llm_config.get("meta_model", "google/gemma-2-9b-it:free"),
+            "reasoning": llm_config.get("reasoning_model", "google/gemma-2-9b-it:free"),
         }
         self.embedding_model = llm_config.get("embedding_model", "qwen/qwen3-embedding-8b")
 
@@ -229,7 +229,18 @@ class OpenRouterRuntime:
                         status_code=response.status_code,
                     )
 
-                data = response.json()
+                response.raise_for_status()
+
+                if not response.text or response.text.strip() == "":
+                    logger.error(f"Embedding API returned empty response body")
+                    raise APIError("Embedding API returned empty response (check model availability)")
+
+                try:
+                    data = response.json()
+                except Exception as e:
+                    logger.error(f"Failed to parse embedding response: {e} | body: {response.text[:500]}")
+                    raise APIError(f"Invalid embedding response: {e}")
+
                 embeddings = [item["embedding"] for item in data["data"]]
                 logger.debug(f"Generated {len(embeddings)} embeddings")
                 return embeddings

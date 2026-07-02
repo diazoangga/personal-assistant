@@ -66,6 +66,22 @@ DDL_STATEMENTS = [
         relevance_score DOUBLE PRECISION DEFAULT 0.5,
         source TEXT,
         url TEXT,
+        status TEXT DEFAULT 'new',
+        created_at TEXT NOT NULL,
+        updated_at TEXT,
+        metadata TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tool_invocations (
+        id SERIAL PRIMARY KEY,
+        session_id TEXT,
+        job_id TEXT,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'ok',
+        detail TEXT,
+        duration_ms INTEGER,
         created_at TEXT NOT NULL,
         metadata TEXT
     )
@@ -154,6 +170,7 @@ DDL_STATEMENTS = [
         target_id TEXT NOT NULL,
         relation_type TEXT NOT NULL,
         weight DOUBLE PRECISION DEFAULT 1.0,
+        evidence TEXT,
         FOREIGN KEY (source_id) REFERENCES concepts(id),
         FOREIGN KEY (target_id) REFERENCES concepts(id)
     )
@@ -292,6 +309,12 @@ DDL_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_conversation_turns_session ON conversation_turns(session_id)",
     "CREATE INDEX IF NOT EXISTS idx_knowledge_entries_user ON knowledge_entries(user_id)",
     "CREATE INDEX IF NOT EXISTS idx_knowledge_entries_quality ON knowledge_entries(quality_score DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_tool_invocations_session ON tool_invocations(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_tool_invocations_job ON tool_invocations(job_id)",
+    # ===== ADDITIVE MIGRATIONS (idempotent; for pre-existing databases) =====
+    "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'new'",
+    "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS updated_at TEXT",
+    "ALTER TABLE concept_relationships ADD COLUMN IF NOT EXISTS evidence TEXT",
 ]
 
 

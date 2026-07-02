@@ -17,6 +17,28 @@ def utcnow() -> datetime:
 
 logger = logging.getLogger(__name__)
 
+# Common words to drop when reducing a question to retrieval keywords.
+_STOPWORDS = {
+    "the", "a", "an", "and", "or", "but", "of", "to", "in", "on", "for", "with",
+    "is", "are", "was", "were", "be", "been", "do", "does", "did", "how", "what",
+    "why", "when", "who", "which", "that", "this", "these", "those", "it", "its",
+    "i", "you", "we", "they", "my", "me", "about", "can", "could", "would",
+    "should", "tell", "give", "show", "please", "explain", "from", "into", "as",
+}
+
+
+def _keywords(text: str, max_terms: int = 8) -> list[str]:
+    """Reduce a free-text query to salient lowercase keywords for LIKE matching."""
+    seen: list[str] = []
+    for raw in (text or "").lower().replace("?", " ").replace(",", " ").split():
+        tok = "".join(ch for ch in raw if ch.isalnum() or ch in "-_")
+        if len(tok) < 3 or tok in _STOPWORDS or tok in seen:
+            continue
+        seen.append(tok)
+        if len(seen) >= max_terms:
+            break
+    return seen
+
 
 def compute_concept_id(label: str, category: str = "general") -> str:
     """Content-addressed concept ID, stable across re-extraction of the same concept."""
@@ -186,7 +208,11 @@ class UnifiedKnowledgeStore:
                 metadata TEXT
             )
         """)
-        
+        # Lifecycle: 'new' (default) -> 'saved' | 'dismissed'. Added via migration
+        # so existing opportunity rows pick it up.
+        await self._add_column_if_missing("opportunities", "status", "status TEXT DEFAULT 'new'")
+        await self._add_column_if_missing("opportunities", "updated_at", "updated_at TEXT")
+
         await self._db.execute("""
             CREATE TABLE IF NOT EXISTS activity_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -285,6 +311,7 @@ class UnifiedKnowledgeStore:
                 target_id TEXT NOT NULL,
                 relation_type TEXT NOT NULL,
                 weight REAL DEFAULT 1.0,
+                evidence TEXT,
                 FOREIGN KEY (source_id) REFERENCES concepts(id),
                 FOREIGN KEY (target_id) REFERENCES concepts(id)
             )
@@ -419,6 +446,23 @@ class UnifiedKnowledgeStore:
             )
         """)
         
+        # Per-session audit trail: which agent/tool/skill ran, with timing + status.
+        # Powers the desktop "session trace" view and the Meta Agent's performance review.
+        await self._db.execute("""
+            CREATE TABLE IF NOT EXISTS tool_invocations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                job_id TEXT,
+                kind TEXT NOT NULL,          -- 'agent' | 'tool' | 'skill'
+                name TEXT NOT NULL,          -- e.g. 'research', 'tavily_search', 'entity_extraction'
+                status TEXT NOT NULL DEFAULT 'ok',  -- 'ok' | 'error'
+                detail TEXT,                 -- short human summary
+                duration_ms INTEGER,
+                created_at TEXT NOT NULL,
+                metadata TEXT
+            )
+        """)
+
         # Create indexes for performance
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_interests_strength ON interests(strength)")
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_interests_label ON interests(label)")
@@ -437,7 +481,9 @@ class UnifiedKnowledgeStore:
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_conversation_turns_session ON conversation_turns(session_id)")
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_entries_user ON knowledge_entries(user_id)")
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_entries_quality ON knowledge_entries(quality_score DESC)")
-        
+        await self._db.execute("CREATE INDEX IF NOT EXISTS idx_tool_invocations_session ON tool_invocations(session_id)")
+        await self._db.execute("CREATE INDEX IF NOT EXISTS idx_tool_invocations_job ON tool_invocations(job_id)")
+
         await self._db.commit()
 
     async def close(self) -> None:
@@ -601,25 +647,34 @@ class UnifiedKnowledgeStore:
     # ========== CONCEPT RELATIONSHIP / GRAPH TRAVERSAL METHODS ==========
 
     async def add_concept_relationship(
-        self, source_id: str, target_id: str, relation_type: str, weight: float = 1.0
+        self,
+        source_id: str,
+        target_id: str,
+        relation_type: str,
+        weight: float = 1.0,
+        evidence: Optional[str] = None,
     ) -> None:
-        """Insert or update a relationship edge between two concepts."""
+        """Insert or update a relationship edge between two concepts.
+
+        `evidence` is the supporting text snippet from relation extraction; it is
+        accepted (and stored) so callers in the research pipeline don't error out.
+        """
         row = await self._db.fetchone(
             "SELECT id FROM concept_relationships WHERE source_id = ? AND target_id = ? AND relation_type = ?",
             (source_id, target_id, relation_type),
         )
         if row:
             await self._db.execute(
-                "UPDATE concept_relationships SET weight = ? WHERE id = ?",
-                (weight, row["id"]),
+                "UPDATE concept_relationships SET weight = ?, evidence = COALESCE(?, evidence) WHERE id = ?",
+                (weight, evidence, row["id"]),
             )
         else:
             await self._db.execute(
                 """
-                INSERT INTO concept_relationships (source_id, target_id, relation_type, weight)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO concept_relationships (source_id, target_id, relation_type, weight, evidence)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (source_id, target_id, relation_type, weight),
+                (source_id, target_id, relation_type, weight, evidence),
             )
         await self._db.commit()
 
@@ -645,6 +700,16 @@ class UnifiedKnowledgeStore:
         for label in interests or []:
             for concept in await self.find_concepts_by_label(label):
                 seeds.add(concept["id"])
+
+        # No explicit filter at all → show the overall graph by seeding from the
+        # most-mentioned concepts. This is what powers the default (topic-less)
+        # graph view in the desktop. A topic that simply matches nothing still
+        # returns empty (seeds stays empty only when filters were requested).
+        if not seeds and seed_ids is None and not interests:
+            rows = await self._db.fetchall(
+                "SELECT id FROM concepts ORDER BY mention_count DESC, created_at DESC LIMIT 30"
+            )
+            seeds = {r["id"] for r in rows}
 
         if not seeds:
             return [], []
@@ -1239,14 +1304,104 @@ class UnifiedKnowledgeStore:
         session_id: str,
         limit: int = 50
     ) -> list[dict[str, Any]]:
-        """Get conversation history for a session."""
+        """Get conversation history for a session, oldest-first.
+
+        Normalizes to the shape the desktop expects: ``text`` (not ``content``)
+        and ``created_at`` (not ``timestamp``), with a string ``id``.
+        """
         rows = await self._db.fetchall("""
             SELECT * FROM conversation_turns
             WHERE session_id = ?
             ORDER BY turn_number DESC
             LIMIT ?
         """, (session_id, limit))
-        return [dict(row) for row in reversed(rows)]
+        out: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            r = dict(row)
+            out.append({
+                "id": str(r.get("id")),
+                "session_id": r.get("session_id"),
+                "turn_number": r.get("turn_number"),
+                "role": r.get("role"),
+                "text": r.get("content"),
+                "created_at": r.get("timestamp"),
+            })
+        return out
+
+    async def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List sessions for the desktop sidebar.
+
+        Returns ``{id, title, kind, updated_at, question_count}`` where ``title``
+        is derived from the session's first user turn (the raw
+        ``conversation_sessions`` row has no human-readable title), so sessions
+        actually render instead of showing blank text.
+        """
+        rows = await self._db.fetchall(
+            """
+            SELECT
+                s.id AS id,
+                s.updated_at AS updated_at,
+                s.question_count AS question_count,
+                s.metadata AS metadata,
+                (SELECT t.content FROM conversation_turns t
+                   WHERE t.session_id = s.id AND t.role = 'user'
+                   ORDER BY t.turn_number ASC LIMIT 1) AS first_q
+            FROM conversation_sessions s
+            ORDER BY s.updated_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            r = dict(row)
+            kind = "ask"
+            meta = r.get("metadata")
+            if meta:
+                try:
+                    md = json.loads(meta) if isinstance(meta, str) else meta
+                    kind = md.get("kind", kind)
+                except (json.JSONDecodeError, AttributeError):
+                    pass
+            first_q = (r.get("first_q") or "").strip()
+            title = (first_q[:60] + "…") if len(first_q) > 60 else (first_q or "Untitled session")
+            out.append({
+                "id": r.get("id"),
+                "title": title,
+                "kind": kind,
+                "updated_at": r.get("updated_at"),
+                "question_count": r.get("question_count", 0),
+            })
+        return out
+
+    async def delete_session(self, session_id: str) -> list[str]:
+        """Delete a session and its full footprint from the relational store.
+
+        Removes conversation turns, tool-invocation audit rows, knowledge entries
+        derived from the session, and the session row itself. Returns the deleted
+        knowledge-entry IDs so the caller can purge their vectors from Qdrant.
+        """
+        entry_rows = await self._db.fetchall(
+            "SELECT id FROM knowledge_entries WHERE source_session_id = ?",
+            (session_id,),
+        )
+        entry_ids = [r["id"] for r in entry_rows]
+
+        # Explicit deletes (don't rely on FK cascade being identical across backends).
+        await self._db.execute(
+            "DELETE FROM knowledge_entries WHERE source_session_id = ?", (session_id,)
+        )
+        await self._db.execute(
+            "DELETE FROM conversation_turns WHERE session_id = ?", (session_id,)
+        )
+        await self._db.execute(
+            "DELETE FROM tool_invocations WHERE session_id = ?", (session_id,)
+        )
+        await self._db.execute(
+            "DELETE FROM conversation_sessions WHERE id = ?", (session_id,)
+        )
+        await self._db.commit()
+        return entry_ids
 
     async def get_session_info(self, session_id: str) -> Optional[dict[str, Any]]:
         """Get session metadata."""
@@ -1310,6 +1465,84 @@ class UnifiedKnowledgeStore:
         """, (user_id, now))
         await self._db.commit()
 
+    # ========== OPPORTUNITY METHODS ==========
+
+    async def upsert_opportunity(self, opp: dict[str, Any]) -> str:
+        """Insert or update an opportunity. Returns its id."""
+        now = utcnow().isoformat()
+        opp_id = opp["id"]
+        await self._db.execute(
+            """
+            INSERT INTO opportunities
+                (id, title, description, relevance_score, source, url, status, created_at, updated_at, metadata)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                description = excluded.description,
+                relevance_score = excluded.relevance_score,
+                source = excluded.source,
+                url = excluded.url,
+                updated_at = excluded.updated_at,
+                metadata = excluded.metadata
+            """,
+            (
+                opp_id,
+                opp.get("title", ""),
+                opp.get("description"),
+                float(opp.get("relevance_score", 0.5)),
+                opp.get("source"),
+                opp.get("url"),
+                opp.get("status", "new"),
+                now,
+                now,
+                json.dumps(opp.get("metadata")) if opp.get("metadata") else None,
+            ),
+        )
+        await self._db.commit()
+        return opp_id
+
+    async def list_opportunities(
+        self, status: Optional[str] = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List opportunities, optionally filtered by status, newest/best first."""
+        if status:
+            rows = await self._db.fetchall(
+                "SELECT * FROM opportunities WHERE status = ? "
+                "ORDER BY relevance_score DESC, created_at DESC LIMIT ?",
+                (status, limit),
+            )
+        else:
+            rows = await self._db.fetchall(
+                "SELECT * FROM opportunities "
+                "ORDER BY relevance_score DESC, created_at DESC LIMIT ?",
+                (limit,),
+            )
+        return [dict(r) for r in rows]
+
+    async def set_opportunity_status(self, opportunity_id: str, status: str) -> None:
+        """Update an opportunity's lifecycle status ('saved' | 'dismissed' | 'new')."""
+        await self._db.execute(
+            "UPDATE opportunities SET status = ?, updated_at = ? WHERE id = ?",
+            (status, utcnow().isoformat(), opportunity_id),
+        )
+        await self._db.commit()
+
+    async def link_opportunity_interest(
+        self, opportunity_id: str, interest_id: str, relevance_score: float = 0.5
+    ) -> None:
+        """Link an opportunity to the interest that motivated it (idempotent)."""
+        await self._db.execute(
+            """
+            INSERT INTO opportunity_interest_links
+                (opportunity_id, interest_id, relevance_score, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(opportunity_id, interest_id) DO UPDATE SET
+                relevance_score = excluded.relevance_score
+            """,
+            (opportunity_id, interest_id, relevance_score, utcnow().isoformat()),
+        )
+        await self._db.commit()
+
     # ========== KNOWLEDGE ENTRY METHODS ==========
 
     async def store_knowledge_entry(
@@ -1357,11 +1590,113 @@ class UnifiedKnowledgeStore:
         return [dict(row) for row in rows]
 
     async def search_knowledge_entries(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
-        """Search knowledge entries by question/answer content."""
-        rows = await self._db.fetchall("""
-            SELECT * FROM knowledge_entries
-            WHERE question LIKE ? OR answer LIKE ?
-            ORDER BY quality_score DESC
-            LIMIT ?
-        """, (f"%{query}%", f"%{query}%", limit))
+        """Search knowledge entries by question/answer content.
+
+        Matches on individual keywords (not the whole query string), so a
+        multi-word question still retrieves entries that share any salient term.
+        """
+        keywords = _keywords(query)
+        if not keywords:
+            return []
+        clause = " OR ".join(["question LIKE ? OR answer LIKE ?"] * len(keywords))
+        params: list[Any] = []
+        for kw in keywords:
+            params.extend([f"%{kw}%", f"%{kw}%"])
+        params.append(limit)
+        rows = await self._db.fetchall(
+            f"SELECT * FROM knowledge_entries WHERE {clause} "
+            f"ORDER BY quality_score DESC LIMIT ?",
+            tuple(params),
+        )
         return [dict(row) for row in rows]
+
+    async def retrieve_context(
+        self, query: str, limit: int = 6
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Keyword RAG over the relational store.
+
+        Returns the most relevant prior answers, concepts, and papers for a
+        query. Used by the ask path to ground the LLM in stored knowledge
+        instead of answering cold. Backend-agnostic (no embeddings required),
+        so it works without Qdrant.
+        """
+        keywords = _keywords(query)
+        if not keywords:
+            return {"entries": [], "concepts": [], "citations": []}
+
+        def _like_clause(*cols: str) -> tuple[str, list[Any]]:
+            ors, ps = [], []
+            for kw in keywords:
+                for col in cols:
+                    ors.append(f"{col} LIKE ?")
+                    ps.append(f"%{kw}%")
+            return "(" + " OR ".join(ors) + ")", ps
+
+        entries = await self.search_knowledge_entries(query, limit=limit)
+
+        c_clause, c_params = _like_clause("label", "description")
+        concepts = await self._db.fetchall(
+            f"SELECT id, label, description, category, mention_count FROM concepts "
+            f"WHERE {c_clause} ORDER BY mention_count DESC LIMIT ?",
+            tuple(c_params + [limit]),
+        )
+
+        cit_clause, cit_params = _like_clause("title", "abstract", "tldr")
+        citations = await self._db.fetchall(
+            f"SELECT id, title, tldr, abstract, url, year FROM citations "
+            f"WHERE {cit_clause} ORDER BY citation_count DESC LIMIT ?",
+            tuple(cit_params + [limit]),
+        )
+
+        return {
+            "entries": [dict(r) for r in entries],
+            "concepts": [dict(r) for r in concepts],
+            "citations": [dict(r) for r in citations],
+        }
+
+    # ========== AUDIT / TRACE METHODS ==========
+
+    async def record_invocation(
+        self,
+        kind: str,
+        name: str,
+        *,
+        session_id: Optional[str] = None,
+        job_id: Optional[str] = None,
+        status: str = "ok",
+        detail: Optional[str] = None,
+        duration_ms: Optional[int] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Record that an agent/tool/skill ran. Best-effort: never raises."""
+        try:
+            await self._db.execute(
+                "INSERT INTO tool_invocations "
+                "(session_id, job_id, kind, name, status, detail, duration_ms, created_at, metadata) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    job_id,
+                    kind,
+                    name,
+                    status,
+                    detail,
+                    duration_ms,
+                    utcnow().isoformat(),
+                    json.dumps(metadata) if metadata else None,
+                ),
+            )
+            await self._db.commit()
+        except Exception as e:  # pragma: no cover - telemetry must not break the request
+            logger.warning(f"record_invocation failed ({kind}/{name}): {e}")
+
+    async def get_session_trace(
+        self, session_id: str, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """Return the ordered audit trail (agent/tool/skill calls) for a session."""
+        rows = await self._db.fetchall(
+            "SELECT id, session_id, job_id, kind, name, status, detail, duration_ms, created_at "
+            "FROM tool_invocations WHERE session_id = ? ORDER BY id ASC LIMIT ?",
+            (session_id, limit),
+        )
+        return [dict(r) for r in rows]
