@@ -1271,7 +1271,7 @@ class UnifiedKnowledgeStore:
             INSERT INTO user_stats (user_id, total_questions, last_active, updated_at)
             VALUES (?, 1, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
-                total_questions = total_questions + 1,
+                total_questions = user_stats.total_questions + 1,
                 last_active = excluded.last_active,
                 updated_at = excluded.updated_at
         """, (user_id, now, now))
@@ -1298,7 +1298,7 @@ class UnifiedKnowledgeStore:
             INSERT INTO user_stats (user_id, total_knowledge_entries, updated_at)
             VALUES (?, 1, ?)
             ON CONFLICT(user_id) DO UPDATE SET
-                total_knowledge_entries = total_knowledge_entries + 1,
+                total_knowledge_entries = user_stats.total_knowledge_entries + 1,
                 updated_at = excluded.updated_at
         """, (user_id, now))
         await self._db.commit()
