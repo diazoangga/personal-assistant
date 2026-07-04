@@ -83,6 +83,7 @@ def _load_config() -> dict:
         "slack_bot_token": os.getenv("SLACK_BOT_TOKEN", ""),
         "slack_app_token": os.getenv("SLACK_APP_TOKEN", ""),
         "tavily_api_key": os.getenv("TAVILY_API_KEY", ""),
+        "request_timeout": parse_int("REQUEST_TIMEOUT", 60),
 
         # General settings
         "general": {
@@ -488,7 +489,7 @@ def status_cmd():
     has_github = bool(config.get("github_token"))
     
     console.print(f"OpenRouter API: {'[green]Configured[/]' if has_openrouter else '[red]Missing[/]'}")
-    console.print(f"GitHub Token:   {'[green]Configured[/]' if has_github else '[yellow]Not set (ingest won\'t work)[/]'}")
+    console.print(f"GitHub Token:   {'[green]Configured[/]' if has_github else '[yellow]Not set (ingest wont work)[/]'}")
     console.print(f"Engine:         {'[green]Ready[/]' if _engine else '[yellow]Not initialized[/]'}")
 
 
