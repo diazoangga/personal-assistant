@@ -143,15 +143,23 @@ class PersonalAssistantDaemon:
         """
         self.logger.info(f"Connector registered: {connector.name}")
 
-    async def run(self) -> None:
-        """Main daemon loop."""
+    async def run(self, install_signal_handlers: bool = True) -> None:
+        """Main daemon loop.
+
+        Args:
+            install_signal_handlers: Install SIGTERM/SIGINT handlers for standalone
+                operation. Must be False when embedded in the API process — otherwise
+                the daemon steals the signals uvicorn relies on to shut down, and the
+                server never releases its port on Ctrl-C / kill.
+        """
         self.running = True
         self.logger.info(f"Starting daemon loop (check interval: {self.config.check_interval}s, ingest interval: {self.config.ingest_interval}m)")
 
-        # Setup signal handlers for graceful shutdown
-        loop = asyncio.get_event_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, lambda: asyncio.create_task(self.shutdown()))
+        # Setup signal handlers for graceful shutdown (standalone mode only).
+        if install_signal_handlers:
+            loop = asyncio.get_event_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                loop.add_signal_handler(sig, lambda: asyncio.create_task(self.shutdown()))
 
         try:
             while self.running:

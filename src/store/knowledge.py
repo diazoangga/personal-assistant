@@ -182,6 +182,7 @@ class UnifiedKnowledgeStore:
                 relevance_score REAL DEFAULT 0.5,
                 source TEXT,
                 url TEXT,
+                status TEXT NOT NULL DEFAULT 'new',
                 created_at TEXT NOT NULL,
                 metadata TEXT
             )
@@ -249,6 +250,7 @@ class UnifiedKnowledgeStore:
         await self._add_column_if_missing("citations", "source", "source TEXT")
         await self._add_column_if_missing("citations", "last_researched_at", "last_researched_at TEXT")
         await self._add_column_if_missing("citations", "embedding_cached", "embedding_cached INTEGER DEFAULT 0")
+        await self._add_column_if_missing("opportunities", "status", "status TEXT NOT NULL DEFAULT 'new'")
 
         # Recreate citation_relationships with a UNIQUE edge constraint if it predates one.
         await self._migrate_citation_relationships()
@@ -1358,3 +1360,92 @@ class UnifiedKnowledgeStore:
             LIMIT ?
         """, (f"%{query}%", f"%{query}%", limit))
         return [dict(row) for row in rows]
+
+    # ========== OPPORTUNITY METHODS ==========
+
+    async def upsert_opportunity(
+        self,
+        opp_id: str,
+        title: str,
+        description: Optional[str] = None,
+        relevance_score: float = 0.5,
+        source: Optional[str] = None,
+        url: Optional[str] = None,
+        status: str = "new",
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Insert or update a proactive opportunity."""
+        now = utcnow().isoformat()
+        await self._db.execute("""
+            INSERT INTO opportunities
+                (id, title, description, relevance_score, source, url, status, created_at, metadata)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                description = excluded.description,
+                relevance_score = excluded.relevance_score,
+                source = excluded.source,
+                url = excluded.url
+        """, (
+            opp_id, title, description, relevance_score, source, url, status, now,
+            json.dumps(metadata) if metadata else None,
+        ))
+        await self._db.commit()
+
+    async def get_opportunities(
+        self, status: Optional[str] = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """Get opportunities, optionally filtered by status, newest first."""
+        if status:
+            rows = await self._db.fetchall(
+                "SELECT * FROM opportunities WHERE status = ? "
+                "ORDER BY relevance_score DESC, created_at DESC LIMIT ?",
+                (status, limit),
+            )
+        else:
+            rows = await self._db.fetchall(
+                "SELECT * FROM opportunities "
+                "ORDER BY relevance_score DESC, created_at DESC LIMIT ?",
+                (limit,),
+            )
+        return [dict(row) for row in rows]
+
+    async def set_opportunity_status(self, opp_id: str, status: str) -> None:
+        """Update an opportunity's curation status (new|saved|dismissed)."""
+        await self._db.execute(
+            "UPDATE opportunities SET status = ? WHERE id = ?", (status, opp_id)
+        )
+        await self._db.commit()
+
+    # ========== SESSION DELETION ==========
+
+    async def delete_conversation_session(self, session_id: str) -> int:
+        """Delete a session, its turns, and any knowledge entries sourced from it.
+
+        Returns the number of knowledge entries removed. Turns cascade via the
+        conversation_turns FK; knowledge_entries only SET NULL on delete, so they
+        are removed explicitly here to keep the digests view consistent.
+        """
+        ke = await self._db.fetchone(
+            "SELECT COUNT(*) AS c FROM knowledge_entries WHERE source_session_id = ?",
+            (session_id,),
+        )
+        deleted = ke["c"] if ke else 0
+        await self._db.execute(
+            "DELETE FROM knowledge_entries WHERE source_session_id = ?", (session_id,)
+        )
+        await self._db.execute(
+            "DELETE FROM conversation_turns WHERE session_id = ?", (session_id,)
+        )
+        await self._db.execute(
+            "DELETE FROM conversation_sessions WHERE id = ?", (session_id,)
+        )
+        await self._db.commit()
+        return deleted
+
+    async def get_top_concepts(self, limit: int = 40) -> list[dict[str, Any]]:
+        """Return the most-mentioned concepts (seed set for the overall graph view)."""
+        return await self._db.fetchall(
+            "SELECT * FROM concepts ORDER BY mention_count DESC, created_at DESC LIMIT ?",
+            (limit,),
+        )

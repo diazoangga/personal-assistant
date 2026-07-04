@@ -66,10 +66,13 @@ DDL_STATEMENTS = [
         relevance_score DOUBLE PRECISION DEFAULT 0.5,
         source TEXT,
         url TEXT,
+        status TEXT NOT NULL DEFAULT 'new',
         created_at TEXT NOT NULL,
         metadata TEXT
     )
     """,
+    # Additive migration for pre-existing opportunities tables (no-op if present).
+    "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new'",
     """
     CREATE TABLE IF NOT EXISTS activity_log (
         id SERIAL PRIMARY KEY,

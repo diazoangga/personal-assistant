@@ -13,7 +13,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from . import hub as hub_mod
 from .deps import get_engine, get_hub, get_store, get_user, require_auth
@@ -135,3 +135,78 @@ async def feedback(req: FeedbackRequest) -> JobStarted:
 
     asyncio.create_task(hub_mod.run_text_job(hub, rec.job_id, "feedback", _do()))
     return JobStarted(job_id=rec.job_id, kind="feedback")
+
+
+# --------------------------------------------------------------------------- #
+# Sessions
+# --------------------------------------------------------------------------- #
+@router.delete("/sessions/{session_id}")
+async def delete_session(session_id: str) -> dict:
+    """Delete a session, its turns, and any knowledge entries sourced from it."""
+    store = get_store()
+    deleted = await store.delete_conversation_session(session_id)
+    return {"session_id": session_id, "knowledge_entries_deleted": deleted}
+
+
+# --------------------------------------------------------------------------- #
+# Opportunities (proactive recommendations)
+# --------------------------------------------------------------------------- #
+@router.post("/opportunities/synthesize", response_model=JobStarted)
+async def synthesize_opportunities() -> JobStarted:
+    """Derive fresh opportunities from the user's strongest interests and recent research.
+
+    Runs as a streamed job so the desktop app can show progress and refresh the
+    Opportunities panel on completion. Deterministic (no LLM dependency): each
+    strong interest without an open opportunity yields one, scored by strength.
+    """
+    hub = get_hub()
+    store = get_store()
+    rec = hub.create("opportunities")
+
+    async def _do() -> str:
+        interests = await store.get_interests(min_strength=0.3)
+        interests = sorted(interests, key=lambda i: i.get("strength", 0), reverse=True)[:10]
+        existing = {
+            o.get("title") for o in await store.get_opportunities(limit=200)
+        }
+        created = 0
+        for interest in interests:
+            label = interest.get("label", "")
+            title = f"Go deeper on {label}"
+            if title in existing:
+                continue
+            runs = await store.get_research_runs(topic=label, limit=1)
+            if runs and runs[0].get("summary"):
+                description = f"Recent research summary: {runs[0]['summary'][:280]}"
+                url = None
+            else:
+                description = (
+                    f"You keep returning to \"{label}\". Kick off a deep research run "
+                    f"to build out its citation and concept graph."
+                )
+                url = None
+            await store.upsert_opportunity(
+                opp_id=f"opp-{uuid.uuid4().hex[:12]}",
+                title=title,
+                description=description,
+                relevance_score=float(interest.get("strength", 0.5)),
+                source="synthesis",
+                url=url,
+                status="new",
+                metadata={"interest": label},
+            )
+            created += 1
+        return f"Synthesized {created} new opportunit{'y' if created == 1 else 'ies'}."
+
+    asyncio.create_task(hub_mod.run_text_job(hub, rec.job_id, "opportunities", _do()))
+    return JobStarted(job_id=rec.job_id, kind="opportunities")
+
+
+@router.post("/opportunities/{opportunity_id}/{action}")
+async def curate_opportunity(opportunity_id: str, action: str) -> dict:
+    """Save or dismiss an opportunity."""
+    if action not in ("save", "dismiss"):
+        raise HTTPException(status_code=400, detail="action must be 'save' or 'dismiss'")
+    status = "saved" if action == "save" else "dismissed"
+    await get_store().set_opportunity_status(opportunity_id, status)
+    return {"id": opportunity_id, "status": status}

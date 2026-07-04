@@ -2,6 +2,8 @@
 
 AI Personal Assistant powered by OpenRouter (Gemma4-31B free tier) with continuous cognitive engine architecture.
 
+> 📖 **New here? Read the [User Guide](docs/USER_GUIDE.md)** — full setup, running the backend + desktop app, feature walkthrough, API reference, and troubleshooting.
+
 ## Features
 
 - **Continuous sensing**: Monitors your activities (GitHub, browser, Slack, calendar)

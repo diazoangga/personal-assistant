@@ -52,7 +52,9 @@ async def lifespan(app: FastAPI):
     logger.info("[2/3] Starting daemon...")
     daemon = PersonalAssistantDaemon(config)
     await daemon.initialize()
-    daemon_task = asyncio.create_task(daemon.run())
+    # Do NOT let the daemon install its own signal handlers here: uvicorn owns
+    # SIGINT/SIGTERM in this process and needs them to shut down and free the port.
+    daemon_task = asyncio.create_task(daemon.run(install_signal_handlers=False))
 
     # Wire dependencies.
     logger.info("[3/3] Wiring API dependencies...")
@@ -135,7 +137,16 @@ def main() -> None:
     )
     host = os.getenv("LOCAL_API_HOST", "127.0.0.1")
     port = int(os.getenv("LOCAL_API_PORT", "8787"))
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    # timeout_graceful_shutdown bounds how long uvicorn waits for in-flight
+    # requests/streams (the desktop app holds long-lived WS/SSE connections) to
+    # close on shutdown, so the port is always released promptly on Ctrl-C / kill.
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level="info",
+        timeout_graceful_shutdown=10,
+    )
 
 
 if __name__ == "__main__":
