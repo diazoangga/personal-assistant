@@ -19,6 +19,7 @@ class _State:
     engine: Optional[PersonalAssistantEngine] = None
     hub: Optional[EventHub] = None
     daemon: Optional[Any] = None  # PersonalAssistantDaemon (avoid import cycle)
+    workers: Optional[Any] = None  # WorkerManager
     config: dict[str, Any] = {}
     token: Optional[str] = None
     user: str = "local"
@@ -35,13 +36,19 @@ def set_dependencies(
     config: dict[str, Any],
     token: Optional[str],
     user: str,
+    workers: Any = None,
 ) -> None:
     _state.engine = engine
     _state.hub = hub
     _state.daemon = daemon
+    _state.workers = workers
     _state.config = config
     _state.token = token or None
     _state.user = user or "local"
+
+
+def get_workers() -> Any:
+    return _state.workers
 
 
 def get_engine() -> PersonalAssistantEngine:

@@ -12,11 +12,12 @@ import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
+from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from . import hub as hub_mod
-from .deps import get_engine, get_hub, get_store, get_user, require_auth
+from .deps import get_engine, get_hub, get_store, get_user, get_workers, require_auth
 from .models import (
     ChatRequest,
     FeedbackRequest,
@@ -132,3 +133,43 @@ async def feedback(req: FeedbackRequest) -> JobStarted:
 
     asyncio.create_task(hub_mod.run_text_job(hub, rec.job_id, "feedback", _do()))
     return JobStarted(job_id=rec.job_id, kind="feedback")
+
+
+@router.post("/opportunities/synthesize", response_model=JobStarted)
+async def synthesize_opportunities() -> JobStarted:
+    """Run the Opportunity Agent now as a tracked job."""
+    engine = get_engine()
+    hub = get_hub()
+    rec = hub.create("opportunities")
+
+    async def _do() -> str:
+        created = await engine.synthesize_opportunities()
+        return f"Synthesized {len(created)} opportunity(ies)."
+
+    asyncio.create_task(
+        hub_mod.run_text_job(hub, rec.job_id, "opportunities", _do(), store=get_store())
+    )
+    return JobStarted(job_id=rec.job_id, kind="opportunities")
+
+
+@router.post("/opportunities/{opportunity_id}/{action}")
+async def update_opportunity(opportunity_id: str, action: str) -> dict[str, Any]:
+    """Save or dismiss an opportunity."""
+    status_map = {"save": "saved", "dismiss": "dismissed"}
+    if action not in status_map:
+        raise HTTPException(status_code=400, detail="action must be 'save' or 'dismiss'")
+    await get_store().set_opportunity_status(opportunity_id, status_map[action])
+    return {"ok": True, "id": opportunity_id, "status": status_map[action]}
+
+
+@router.post("/workers/{name}/run")
+async def run_worker(name: str) -> dict[str, Any]:
+    """Trigger a background worker immediately; returns its job_id to stream."""
+    workers = get_workers()
+    if workers is None:
+        raise HTTPException(status_code=503, detail="worker manager not available")
+    try:
+        job_id = await workers.run_worker(name)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"unknown worker: {name}")
+    return {"job_id": job_id, "worker": name}

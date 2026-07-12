@@ -183,9 +183,11 @@ class UnifiedKnowledgeStore:
                 source TEXT,
                 url TEXT,
                 created_at TEXT NOT NULL,
-                metadata TEXT
+                metadata TEXT,
+                status TEXT DEFAULT 'new'
             )
         """)
+        await self._add_column_if_missing("opportunities", "status", "status TEXT DEFAULT 'new'")
         
         await self._db.execute("""
             CREATE TABLE IF NOT EXISTS activity_log (
@@ -452,6 +454,20 @@ class UnifiedKnowledgeStore:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 UNIQUE(scope, dedup_key)
+            )
+        """)
+
+        # ===== BACKGROUND WORKER RUN HISTORY =====
+
+        await self._db.execute("""
+            CREATE TABLE IF NOT EXISTS worker_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                worker TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'running',
+                detail TEXT,
+                job_id TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT
             )
         """)
 
@@ -1331,6 +1347,89 @@ class UnifiedKnowledgeStore:
             (session_id, limit),
         )
         return [dict(row) for row in rows]
+
+    # ========== OPPORTUNITY METHODS ==========
+
+    async def upsert_opportunity(self, opp: dict[str, Any]) -> None:
+        """Insert or update a proactive opportunity."""
+        now = utcnow().isoformat()
+        await self._db.execute(
+            """
+            INSERT INTO opportunities (id, title, description, relevance_score, source, url, created_at, metadata, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                description = excluded.description,
+                relevance_score = excluded.relevance_score
+            """,
+            (
+                opp["id"], opp["title"], opp.get("description"),
+                opp.get("relevance_score", 0.5), opp.get("source"), opp.get("url"),
+                opp.get("created_at", now),
+                json.dumps(opp.get("metadata")) if opp.get("metadata") else None,
+                opp.get("status", "new"),
+            ),
+        )
+        await self._db.commit()
+
+    async def get_opportunities(
+        self, status: Optional[str] = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List opportunities, optionally filtered by status, best first."""
+        if status:
+            rows = await self._db.fetchall(
+                "SELECT * FROM opportunities WHERE status = ? "
+                "ORDER BY relevance_score DESC, created_at DESC LIMIT ?",
+                (status, limit),
+            )
+        else:
+            rows = await self._db.fetchall(
+                "SELECT * FROM opportunities ORDER BY relevance_score DESC, created_at DESC LIMIT ?",
+                (limit,),
+            )
+        return [dict(r) for r in rows]
+
+    async def set_opportunity_status(self, opportunity_id: str, status: str) -> None:
+        """Mark an opportunity saved/dismissed/new."""
+        await self._db.execute(
+            "UPDATE opportunities SET status = ? WHERE id = ?", (status, opportunity_id)
+        )
+        await self._db.commit()
+
+    # ========== WORKER RUN METHODS ==========
+
+    async def start_worker_run(self, worker: str, job_id: Optional[str] = None) -> int:
+        """Record the start of a worker run; returns its row id."""
+        now = utcnow().isoformat()
+        await self._db.execute(
+            "INSERT INTO worker_runs (worker, status, job_id, started_at) VALUES (?, ?, ?, ?)",
+            (worker, "running", job_id, now),
+        )
+        await self._db.commit()
+        row = await self._db.fetchone(
+            "SELECT id FROM worker_runs WHERE worker = ? ORDER BY id DESC LIMIT 1", (worker,)
+        )
+        return row["id"] if row else 0
+
+    async def finish_worker_run(self, run_id: int, status: str, detail: Optional[str] = None) -> None:
+        """Record the completion of a worker run."""
+        await self._db.execute(
+            "UPDATE worker_runs SET status = ?, detail = ?, finished_at = ? WHERE id = ?",
+            (status, detail, utcnow().isoformat(), run_id),
+        )
+        await self._db.commit()
+
+    async def get_latest_worker_runs(self) -> list[dict[str, Any]]:
+        """Most recent run per worker (for the workers status panel)."""
+        rows = await self._db.fetchall(
+            """
+            SELECT w.* FROM worker_runs w
+            JOIN (SELECT worker, MAX(id) AS max_id FROM worker_runs GROUP BY worker) m
+              ON w.id = m.max_id
+            ORDER BY w.started_at DESC
+            """,
+        )
+        return [dict(r) for r in rows]
 
     # ========== PERSISTENT MEMORY METHODS ==========
 

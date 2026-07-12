@@ -46,6 +46,8 @@ class PersonalAssistantEngine:
         self._brainstorming_agent: Optional[BrainstormingAgent] = None
         self._research_agent: Optional[Any] = None
         self._memory: Optional[MemoryService] = None
+        self._opportunity_agent: Optional[Any] = None
+        self._digest_agent: Optional[Any] = None
         self._question_counter: dict[str, int] = {}
         self._question_batch_buffer: dict[str, list[str]] = {}
 
@@ -129,6 +131,14 @@ class PersonalAssistantEngine:
         # Persistent memory service (recall before / write after each chat turn).
         self._memory = MemoryService(store=self._knowledge_store, llm=self._llm)
         logger.info("        ✓ Memory service ready")
+
+        # Proactive sub-agents (also driven by background workers).
+        from .agents.opportunity.agent import OpportunityAgent
+        from .agents.digest.agent import DigestAgent
+
+        self._opportunity_agent = OpportunityAgent(store=self._knowledge_store, llm=self._llm)
+        self._digest_agent = DigestAgent(store=self._knowledge_store, llm=self._llm)
+        logger.info("        ✓ Opportunity + Digest agents ready")
 
         logger.info("[6/6] Engine startup complete")
         logger.info("=" * 60)
@@ -296,6 +306,36 @@ class PersonalAssistantEngine:
 
         logger.debug(f"Chat turn completed ({len(result.text)} chars)")
         return result.text
+
+    async def synthesize_opportunities(self, limit: int = 5) -> list[dict[str, Any]]:
+        """Run the Opportunity Agent to generate proactive recommendations."""
+        assert self._opportunity_agent is not None
+        return await self._opportunity_agent.synthesize(limit=limit)
+
+    async def get_digest(self, day: Optional[str] = None) -> dict[str, Any]:
+        """Assemble today's digest briefing."""
+        assert self._digest_agent is not None
+        return await self._digest_agent.make_digest(day)
+
+    async def auto_research_due_interests(self, threshold: float = 0.5) -> str:
+        """Background trigger: research the strongest interest not yet covered.
+
+        Picks the single highest-strength interest above `threshold` that has no
+        research run yet, and runs the pipeline for it. Returns a summary string.
+        """
+        assert self._research_agent is not None and self._knowledge_store is not None
+        interests = await self._knowledge_store.get_interests(min_strength=threshold)
+        for interest in interests:
+            runs = await self._knowledge_store.get_research_runs(topic=interest["label"], limit=1)
+            if not runs:
+                result = await self._research_agent.research(
+                    interest["label"], depth="shallow", trigger_source="interest_trigger"
+                )
+                return (
+                    f"Auto-researched '{interest['label']}': "
+                    f"{result.new_papers} papers, {result.new_concepts} concepts."
+                )
+        return "No interests due for auto-research."
 
     async def research(self, topic: str, depth: int = 2, user: str = "cli") -> str:
         """Research a topic using the Research Agent (citation graph + knowledge graph)."""

@@ -18,7 +18,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from .deps import get_daemon, get_store, require_auth
+from .deps import get_daemon, get_engine, get_store, get_workers, require_auth
 from .models import DaemonStatus, HealthResponse
 
 router = APIRouter(prefix="/api", tags=["queries"], dependencies=[Depends(require_auth)])
@@ -250,6 +250,27 @@ async def delete_session(session_id: str) -> dict[str, Any]:
     )
     await store._db.commit()
     return {"session_id": session_id, "knowledge_entries_deleted": deleted}
+
+
+@router.get("/opportunities")
+async def opportunities(
+    status: Optional[str] = Query(None, description="new | saved | dismissed"),
+    limit: int = Query(50, ge=1, le=200),
+) -> list[dict[str, Any]]:
+    """Proactive recommendations for the dashboard's Opportunities panel."""
+    return await get_store().get_opportunities(status=status, limit=limit)
+
+
+@router.get("/digest")
+async def digest(date: Optional[str] = Query(None)) -> dict[str, Any]:
+    """Today's briefing: headline + opportunities + top interests."""
+    return await get_engine().get_digest(date)
+
+
+@router.get("/workers")
+async def workers() -> list[dict[str, Any]]:
+    """Latest run per background worker, for the Workers status panel."""
+    return await get_store().get_latest_worker_runs()
 
 
 @router.get("/memory")
