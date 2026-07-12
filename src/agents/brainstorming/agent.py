@@ -40,9 +40,11 @@ class BrainstormingAgent:
         llm: Any,
         config: dict[str, Any],
         chat_llm: Optional[Any] = None,
+        research_agent: Optional[Any] = None,
     ):
         self.store = store
         self.reasoning_llm = llm  # OpenRouterRuntime, shared with the rest of the engine
+        self.research_agent = research_agent  # delegated to by the launch_research tool
 
         llm_config = config.get("llm", {})
         brainstorm_config = config.get("agents", {}).get("brainstorming", {})
@@ -72,6 +74,7 @@ class BrainstormingAgent:
             thread_id=thread_id,
             turn=TurnContext(),
             tavily_api_key=self.tavily_api_key,
+            research_agent=self.research_agent,
         )
 
     async def answer(

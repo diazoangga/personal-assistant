@@ -83,6 +83,7 @@ class ToolDeps:
     thread_id: str
     turn: TurnContext
     tavily_api_key: Optional[str] = None
+    research_agent: Any = None  # ResearchAgent — delegated to by the launch_research tool
 
 
 def get_available_tools(deps: ToolDeps) -> list[StructuredTool]:
@@ -99,6 +100,7 @@ def get_available_tools(deps: ToolDeps) -> list[StructuredTool]:
             _build_show_research_graph(deps),
             _build_register_knowledge(deps),
             _build_deep_research(deps),
+            _build_launch_research(deps),
             _build_research_documentation(deps),
             _build_research_gap_analysis(deps),
             _build_solution_proposal(deps),
@@ -413,6 +415,47 @@ questions. Be concise but substantive."""
             "knowledge graph."
         ),
         args_schema=DeepResearchArgs,
+    )
+
+
+# ========== 6b. launch_research (sub-agent delegation) ==========
+
+
+class LaunchResearchArgs(BaseModel):
+    topic: str = Field(description="Topic to research deeply via the citation-graph pipeline")
+    depth: str = Field(
+        default="normal",
+        description="'shallow', 'normal', or 'deep' — controls breadth of the citation search",
+    )
+
+
+def _build_launch_research(deps: ToolDeps) -> StructuredTool:
+    async def _run(topic: str, depth: str = "normal") -> str:
+        logger.info(f"[Tool] Delegating to Research sub-agent: '{topic}' (depth={depth})")
+        if deps.research_agent is None:
+            return "The deep research sub-agent is not available in this context."
+        if depth not in ("shallow", "normal", "deep"):
+            depth = "normal"
+        result = await deps.research_agent.research(
+            topic, depth=depth, trigger_source="chat"
+        )
+        return (
+            f"Deep research on '{topic}' complete: {result.new_papers} new papers, "
+            f"{result.new_concepts} new concepts, {result.new_edges} relationships added "
+            f"to the knowledge graph.\n\n{result.summary}"
+        )
+
+    return StructuredTool.from_function(
+        coroutine=_run,
+        name="launch_research",
+        description=(
+            "Delegate to the deep Research sub-agent: runs the full citation-graph "
+            "pipeline (searches papers, follows citations, extracts concepts into the "
+            "knowledge graph, synthesizes findings). Use for substantial research "
+            "requests where building the knowledge graph matters; heavier and slower "
+            "than deep_research, which only summarizes web + existing knowledge."
+        ),
+        args_schema=LaunchResearchArgs,
     )
 
 

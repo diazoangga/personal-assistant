@@ -18,8 +18,7 @@ from fastapi import APIRouter, Depends
 from . import hub as hub_mod
 from .deps import get_engine, get_hub, get_store, get_user, require_auth
 from .models import (
-    AskRequest,
-    BrainstormRequest,
+    ChatRequest,
     FeedbackRequest,
     JobStarted,
     ResearchRequest,
@@ -43,44 +42,32 @@ def _normalize_depth(depth) -> int:
     return 3
 
 
-@router.post("/ask", response_model=JobStarted)
-async def ask(req: AskRequest) -> JobStarted:
+@router.post("/chat", response_model=JobStarted)
+async def chat(req: ChatRequest) -> JobStarted:
+    """Unified conversational entrypoint. Routes every turn through the
+    orchestrator (Brainstorming agent), which decides whether to search the KB,
+    hit the web, or delegate to the Research sub-agent — all visible in the trace.
+    Supersedes the removed /ask and /brainstorm endpoints.
+    """
     engine = get_engine()
     hub = get_hub()
     user = get_user()
     # Ensure a stable session id so the desktop "Sessions" view can group turns.
     session_id = req.session_id or f"{user}-{uuid.uuid4().hex[:8]}"
 
-    rec = hub.create("ask")
-    coro = engine.ask(req.query, user=user, session_id=session_id)
+    rec = hub.create("chat")
+    coro = engine.chat(req.text, user=user, session_id=session_id)
 
     async def _extra() -> dict:
         return {"session_id": session_id}
 
     asyncio.create_task(
         hub_mod.run_text_job(
-            hub, rec.job_id, "ask", coro,
+            hub, rec.job_id, "chat", coro,
             session_id=session_id, store=get_store(), result_extra=_extra,
         )
     )
-    return JobStarted(job_id=rec.job_id, kind="ask")
-
-
-@router.post("/brainstorm", response_model=JobStarted)
-async def brainstorm(req: BrainstormRequest) -> JobStarted:
-    engine = get_engine()
-    hub = get_hub()
-    user = get_user()
-
-    rec = hub.create("brainstorm")
-    coro = engine.brainstorm(req.text, user=user)
-    asyncio.create_task(
-        hub_mod.run_text_job(
-            hub, rec.job_id, "brainstorm", coro,
-            session_id=req.session_id, store=get_store(),
-        )
-    )
-    return JobStarted(job_id=rec.job_id, kind="brainstorm")
+    return JobStarted(job_id=rec.job_id, kind="chat")
 
 
 @router.post("/research", response_model=JobStarted)

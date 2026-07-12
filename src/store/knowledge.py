@@ -1212,17 +1212,23 @@ class UnifiedKnowledgeStore:
         await self._db.commit()
 
     async def get_or_create_session(
-        self, 
-        session_id: str, 
-        user_id: str = "cli"
+        self,
+        session_id: str,
+        user_id: str = "cli",
+        kind: Optional[str] = None,
     ) -> str:
-        """Get existing session or create new one. Returns session_id."""
+        """Get existing session or create new one. Returns session_id.
+
+        `kind` (e.g. "chat") is stored in session metadata on creation so the
+        sidebar can label and icon the session correctly.
+        """
         row = await self._db.fetchone(
             "SELECT id FROM conversation_sessions WHERE id = ?",
             (session_id,)
         )
         if not row:
-            await self.create_conversation_session(session_id, user_id)
+            metadata = {"kind": kind} if kind else None
+            await self.create_conversation_session(session_id, user_id, metadata=metadata)
         return session_id
 
     async def add_conversation_turn(

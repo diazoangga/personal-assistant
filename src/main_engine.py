@@ -103,15 +103,7 @@ class PersonalAssistantEngine:
         self._engine.register_agent("interest", self._interest_agent)
         logger.info("        ✓ Interest Agent ready")
 
-        # Initialize Brainstorming Agent
-        logger.info("      • Initializing Brainstorming Agent...")
-        self._brainstorming_agent = BrainstormingAgent(
-            store=self._knowledge_store, llm=self._llm, config=self.config
-        )
-        self._engine.register_agent("brainstorm", self._brainstorming_agent)
-        logger.info("        ✓ Brainstorming Agent ready")
-
-        # Initialize Research Agent
+        # Initialize Research Agent first — the orchestrator delegates to it as a tool.
         logger.info("      • Initializing Research Agent...")
         from .agents.research.agent import ResearchAgent
 
@@ -120,6 +112,17 @@ class PersonalAssistantEngine:
         )
         self._engine.register_agent("research", self._research_agent)
         logger.info("        ✓ Research Agent ready")
+
+        # Initialize Brainstorming Agent (the conversational orchestrator).
+        logger.info("      • Initializing Brainstorming (orchestrator) Agent...")
+        self._brainstorming_agent = BrainstormingAgent(
+            store=self._knowledge_store,
+            llm=self._llm,
+            config=self.config,
+            research_agent=self._research_agent,
+        )
+        self._engine.register_agent("brainstorm", self._brainstorming_agent)
+        logger.info("        ✓ Brainstorming (orchestrator) Agent ready")
 
         logger.info("[6/6] Engine startup complete")
         logger.info("=" * 60)
@@ -238,6 +241,44 @@ class PersonalAssistantEngine:
 
         result = await self._brainstorming_agent.answer(topic, user_id=user)
         logger.debug(f"Brainstorming completed ({len(result.text)} chars)")
+        return result.text
+
+    async def chat(
+        self, query: str, user: str = "local", session_id: Optional[str] = None
+    ) -> str:
+        """Unified conversational entrypoint — routes every turn through the
+        orchestrator (Brainstorming agent), which decides whether to search the
+        knowledge base, hit the web, or delegate to the Research sub-agent. Both
+        user and assistant turns are persisted so the session replays.
+        """
+        import uuid
+
+        assert self._brainstorming_agent is not None
+        if not session_id:
+            session_id = f"{user}-{uuid.uuid4().hex[:8]}"
+
+        logger.info(f"Chat turn (session={session_id}): {query[:50]}...")
+
+        if self._knowledge_store:
+            await self._knowledge_store.get_or_create_session(session_id, user, kind="chat")
+            await self._knowledge_store.add_conversation_turn(
+                session_id=session_id, role="user", content=query, metadata={"type": "question"}
+            )
+            await self._knowledge_store.increment_user_question_count(user)
+
+        result = await self._brainstorming_agent.answer(
+            query, user_id=user, thread_id=session_id
+        )
+
+        if self._knowledge_store:
+            await self._knowledge_store.add_conversation_turn(
+                session_id=session_id,
+                role="assistant",
+                content=result.text,
+                metadata={"type": "answer", "citations": result.citations},
+            )
+
+        logger.debug(f"Chat turn completed ({len(result.text)} chars)")
         return result.text
 
     async def research(self, topic: str, depth: int = 2, user: str = "cli") -> str:
