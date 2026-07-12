@@ -419,7 +419,27 @@ class UnifiedKnowledgeStore:
                 updated_at TEXT NOT NULL
             )
         """)
-        
+
+        # ===== OBSERVABILITY (trace spans) =====
+
+        await self._db.execute("""
+            CREATE TABLE IF NOT EXISTS agent_traces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                span_id TEXT NOT NULL,
+                parent_span TEXT,
+                session_id TEXT,
+                job_id TEXT,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'ok',
+                detail TEXT,
+                duration_ms INTEGER,
+                tokens_in INTEGER,
+                tokens_out INTEGER,
+                created_at TEXT NOT NULL
+            )
+        """)
+
         # Create indexes for performance
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_interests_strength ON interests(strength)")
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_interests_label ON interests(label)")
@@ -438,6 +458,8 @@ class UnifiedKnowledgeStore:
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_conversation_turns_session ON conversation_turns(session_id)")
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_entries_user ON knowledge_entries(user_id)")
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_entries_quality ON knowledge_entries(quality_score DESC)")
+        await self._db.execute("CREATE INDEX IF NOT EXISTS idx_agent_traces_session ON agent_traces(session_id)")
+        await self._db.execute("CREATE INDEX IF NOT EXISTS idx_agent_traces_job ON agent_traces(job_id)")
         
         await self._db.commit()
 
@@ -1246,6 +1268,48 @@ class UnifiedKnowledgeStore:
             LIMIT ?
         """, (session_id, limit))
         return [dict(row) for row in reversed(rows)]
+
+    # ========== AGENT TRACE METHODS ==========
+
+    async def add_agent_trace(
+        self,
+        *,
+        span_id: str,
+        parent_span: Optional[str],
+        session_id: Optional[str],
+        job_id: Optional[str],
+        kind: str,
+        name: str,
+        status: str = "ok",
+        detail: Optional[str] = None,
+        duration_ms: Optional[int] = None,
+        tokens_in: Optional[int] = None,
+        tokens_out: Optional[int] = None,
+    ) -> None:
+        """Persist one completed trace span (see src/observability/tracer.py)."""
+        await self._db.execute(
+            """
+            INSERT INTO agent_traces
+                (span_id, parent_span, session_id, job_id, kind, name, status,
+                 detail, duration_ms, tokens_in, tokens_out, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                span_id, parent_span, session_id, job_id, kind, name, status,
+                detail, duration_ms, tokens_in, tokens_out, utcnow().isoformat(),
+            ),
+        )
+        await self._db.commit()
+
+    async def get_session_trace(
+        self, session_id: str, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        """All persisted spans for a session, oldest first (nest via parent_span)."""
+        rows = await self._db.fetchall(
+            "SELECT * FROM agent_traces WHERE session_id = ? ORDER BY id ASC LIMIT ?",
+            (session_id, limit),
+        )
+        return [dict(row) for row in rows]
 
     async def get_session_info(self, session_id: str) -> Optional[dict[str, Any]]:
         """Get session metadata."""

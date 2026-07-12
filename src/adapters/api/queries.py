@@ -205,6 +205,31 @@ async def session_turns(
     return [_serialize_turn(r) for r in rows]
 
 
+@router.get("/sessions/{session_id}/trace")
+async def session_trace(
+    session_id: str, limit: int = Query(500, ge=1, le=2000)
+) -> list[dict[str, Any]]:
+    """Persisted agent/tool/skill/llm spans for a session (nest via parent_id)."""
+    rows = await get_store().get_session_trace(session_id, limit=limit)
+    return [
+        {
+            "id": r.get("span_id"),
+            "parent_id": r.get("parent_span"),
+            "session_id": r.get("session_id"),
+            "job_id": r.get("job_id"),
+            "kind": r.get("kind"),
+            "name": r.get("name"),
+            "status": r.get("status"),
+            "detail": r.get("detail"),
+            "duration_ms": r.get("duration_ms"),
+            "tokens_in": r.get("tokens_in"),
+            "tokens_out": r.get("tokens_out"),
+            "created_at": r.get("created_at"),
+        }
+        for r in rows
+    ]
+
+
 @router.delete("/sessions/{session_id}")
 async def delete_session(session_id: str) -> dict[str, Any]:
     """Delete a session, its turns (FK cascade), and its derived knowledge entries."""

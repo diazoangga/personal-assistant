@@ -121,13 +121,23 @@ async def run_text_job(
     kind: str,
     coro: Awaitable[str],
     *,
+    session_id: Optional[str] = None,
+    store: Any = None,
     result_extra: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None,
 ) -> None:
     """Run a coroutine that returns answer text; stream it as one message + result.
 
+    Binds the trace context (job_id/session_id/hub/store) so any agent/tool/LLM
+    call inside `coro` emits live + persisted trace spans (see observability/tracer).
+
     `result_extra`, if given, is awaited after success to enrich the result
     payload (e.g. research run counts).
     """
+    from ...observability.tracer import TraceContext, set_trace_context
+
+    set_trace_context(
+        TraceContext(job_id=job_id, session_id=session_id, hub=hub, store=store)
+    )
     await hub.emit(job_id, events.started(job_id, kind))
     try:
         text = await coro

@@ -58,7 +58,10 @@ async def ask(req: AskRequest) -> JobStarted:
         return {"session_id": session_id}
 
     asyncio.create_task(
-        hub_mod.run_text_job(hub, rec.job_id, "ask", coro, result_extra=_extra)
+        hub_mod.run_text_job(
+            hub, rec.job_id, "ask", coro,
+            session_id=session_id, store=get_store(), result_extra=_extra,
+        )
     )
     return JobStarted(job_id=rec.job_id, kind="ask")
 
@@ -71,7 +74,12 @@ async def brainstorm(req: BrainstormRequest) -> JobStarted:
 
     rec = hub.create("brainstorm")
     coro = engine.brainstorm(req.text, user=user)
-    asyncio.create_task(hub_mod.run_text_job(hub, rec.job_id, "brainstorm", coro))
+    asyncio.create_task(
+        hub_mod.run_text_job(
+            hub, rec.job_id, "brainstorm", coro,
+            session_id=req.session_id, store=get_store(),
+        )
+    )
     return JobStarted(job_id=rec.job_id, kind="brainstorm")
 
 
@@ -106,7 +114,9 @@ async def research(req: ResearchRequest) -> JobStarted:
         }
 
     asyncio.create_task(
-        hub_mod.run_text_job(hub, rec.job_id, "research", coro, result_extra=_extra)
+        hub_mod.run_text_job(
+            hub, rec.job_id, "research", coro, store=store, result_extra=_extra
+        )
     )
     return JobStarted(job_id=rec.job_id, kind="research")
 

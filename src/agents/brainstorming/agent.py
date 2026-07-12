@@ -14,6 +14,7 @@ from typing import Any, Optional
 from langchain_openai import ChatOpenAI
 
 from ...core.events import Message, Result
+from ...observability.tracer import trace_step
 from ...store.knowledge import UnifiedKnowledgeStore
 from .graph import build_graph
 from .state import initial_state
@@ -84,7 +85,8 @@ class BrainstormingAgent:
         state = initial_state(
             query, user_id=user_id, thread_id=thread_id, max_iterations=self.max_iterations
         )
-        final_state = await graph.ainvoke(state)
+        async with trace_step("agent", "orchestrator", detail=query[:80]):
+            final_state = await graph.ainvoke(state)
 
         text = _last_text(final_state)
         citations = [f"{s.get('title', '')} ({s.get('url', '')})" for s in deps.turn.gathered_sources]
@@ -102,7 +104,8 @@ class BrainstormingAgent:
         state = initial_state(
             text_in, user_id=user_id, thread_id=thread_id, max_iterations=self.max_iterations
         )
-        final_state = await graph.ainvoke(state)
+        async with trace_step("agent", "orchestrator", detail=text_in[:80]):
+            final_state = await graph.ainvoke(state)
 
         text = _last_text(final_state)
         citations = [f"{s.get('title', '')} ({s.get('url', '')})" for s in deps.turn.gathered_sources]

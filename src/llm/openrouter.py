@@ -98,6 +98,12 @@ class OpenRouterRuntime:
         model = self.role_models.get(role, self.role_models["meta"])
         logger.debug(f"Making completion request with model: {model}")
 
+        from ..observability.tracer import trace_step
+
+        async with trace_step("llm", model, detail=f"role={role}"):
+            return await self._complete_inner(role, model, prompt, **kwargs)
+
+    async def _complete_inner(self, role: str, model: str, prompt: str, **kwargs: Any) -> str:
         async with self._semaphore:
             await self._check_rate_limits()
 

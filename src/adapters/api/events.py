@@ -52,6 +52,38 @@ def error(job_id: str, message: str) -> dict[str, Any]:
     return {"event_type": "error", "job_id": job_id, "payload": {"message": message}}
 
 
+def trace(
+    job_id: str,
+    *,
+    id: str,
+    parent_id: Optional[str],
+    kind: str,
+    name: str,
+    status: str,
+    detail: Optional[str] = None,
+    duration_ms: Optional[int] = None,
+    tokens_in: Optional[int] = None,
+    tokens_out: Optional[int] = None,
+) -> dict[str, Any]:
+    """A trace span event. Built canonically by observability/tracer.py; mirrored
+    here so any API-layer code can emit the same envelope."""
+    return {
+        "event_type": "trace",
+        "job_id": job_id,
+        "payload": {
+            "id": id,
+            "parent_id": parent_id,
+            "kind": kind,
+            "name": name,
+            "status": status,
+            "detail": detail,
+            "duration_ms": duration_ms,
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+        },
+    }
+
+
 def event_to_dict(event: Event) -> dict[str, Any]:
     """Serialize a core Event into the wire envelope.
 

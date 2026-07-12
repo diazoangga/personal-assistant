@@ -17,9 +17,38 @@ import httpx
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
+from ...observability.tracer import trace_step
 from ...store.knowledge import UnifiedKnowledgeStore, compute_concept_id
 
 logger = logging.getLogger(__name__)
+
+
+def _arg_summary(kwargs: dict[str, Any]) -> str:
+    """Short one-line summary of tool args for the trace detail field."""
+    parts = []
+    for k, v in kwargs.items():
+        s = str(v).replace("\n", " ")
+        if len(s) > 40:
+            s = s[:37] + "…"
+        parts.append(f"{k}={s}")
+    return ", ".join(parts)[:200]
+
+
+def _traced_tool(tool: StructuredTool) -> StructuredTool:
+    """Wrap a tool so each invocation records a 'tool' trace span."""
+    inner = tool.coroutine
+    name = tool.name
+
+    async def _run(**kwargs: Any) -> Any:
+        async with trace_step("tool", name, detail=_arg_summary(kwargs)):
+            return await inner(**kwargs)
+
+    return StructuredTool.from_function(
+        coroutine=_run,
+        name=name,
+        description=tool.description,
+        args_schema=tool.args_schema,
+    )
 
 # Strength policy for register_interest, per source of the signal.
 INTEREST_STRENGTH_BY_SOURCE = {
@@ -57,17 +86,23 @@ class ToolDeps:
 
 
 def get_available_tools(deps: ToolDeps) -> list[StructuredTool]:
-    """Build the 9 capability tools bound to this turn's dependencies."""
+    """Build the 9 capability tools bound to this turn's dependencies.
+
+    Each tool is wrapped so its invocation records a 'tool' trace span
+    (see src/observability/tracer.py)."""
     return [
-        _build_web_search(deps),
-        _build_search_knowledge_base(deps),
-        _build_register_interest(deps),
-        _build_show_research_graph(deps),
-        _build_register_knowledge(deps),
-        _build_deep_research(deps),
-        _build_research_documentation(deps),
-        _build_research_gap_analysis(deps),
-        _build_solution_proposal(deps),
+        _traced_tool(t)
+        for t in (
+            _build_web_search(deps),
+            _build_search_knowledge_base(deps),
+            _build_register_interest(deps),
+            _build_show_research_graph(deps),
+            _build_register_knowledge(deps),
+            _build_deep_research(deps),
+            _build_research_documentation(deps),
+            _build_research_gap_analysis(deps),
+            _build_solution_proposal(deps),
+        )
     ]
 
 
