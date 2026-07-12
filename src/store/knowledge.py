@@ -440,6 +440,21 @@ class UnifiedKnowledgeStore:
             )
         """)
 
+        # ===== PERSISTENT MEMORY (core / semantic / procedural) =====
+
+        await self._db.execute("""
+            CREATE TABLE IF NOT EXISTS agent_memory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope TEXT NOT NULL,
+                content TEXT NOT NULL,
+                dedup_key TEXT NOT NULL,
+                source_session TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(scope, dedup_key)
+            )
+        """)
+
         # Create indexes for performance
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_interests_strength ON interests(strength)")
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_interests_label ON interests(label)")
@@ -1316,6 +1331,67 @@ class UnifiedKnowledgeStore:
             (session_id, limit),
         )
         return [dict(row) for row in rows]
+
+    # ========== PERSISTENT MEMORY METHODS ==========
+
+    async def upsert_memory(
+        self,
+        scope: str,
+        content: str,
+        dedup_key: str,
+        source_session: Optional[str] = None,
+    ) -> None:
+        """Insert or refresh a memory entry (idempotent on scope+dedup_key)."""
+        now = utcnow().isoformat()
+        existing = await self._db.fetchone(
+            "SELECT id FROM agent_memory WHERE scope = ? AND dedup_key = ?",
+            (scope, dedup_key),
+        )
+        if existing:
+            await self._db.execute(
+                "UPDATE agent_memory SET content = ?, updated_at = ? WHERE id = ?",
+                (content, now, existing["id"]),
+            )
+        else:
+            await self._db.execute(
+                """
+                INSERT INTO agent_memory (scope, content, dedup_key, source_session, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (scope, content, dedup_key, source_session, now, now),
+            )
+        await self._db.commit()
+
+    async def get_memory(
+        self, scope: Optional[str] = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """List memory entries, optionally filtered by scope, newest first."""
+        if scope:
+            rows = await self._db.fetchall(
+                "SELECT * FROM agent_memory WHERE scope = ? ORDER BY updated_at DESC LIMIT ?",
+                (scope, limit),
+            )
+        else:
+            rows = await self._db.fetchall(
+                "SELECT * FROM agent_memory ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            )
+        return [dict(r) for r in rows]
+
+    async def search_memory(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        """Keyword recall over semantic memory content (LIKE-based; a vector
+        index is the eventual upgrade)."""
+        rows = await self._db.fetchall(
+            "SELECT * FROM agent_memory WHERE scope = 'semantic' AND content LIKE ? "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (f"%{query}%", limit),
+        )
+        return [dict(r) for r in rows]
+
+    async def delete_memory(self, memory_id: int) -> None:
+        """Forget a single memory entry."""
+        await self._db.execute("DELETE FROM agent_memory WHERE id = ?", (memory_id,))
+        await self._db.commit()
 
     async def get_session_info(self, session_id: str) -> Optional[dict[str, Any]]:
         """Get session metadata."""

@@ -12,6 +12,7 @@ from .core.commands import Command
 from .core.engine import Engine
 from .ingest.pipeline import IngestPipeline
 from .llm.openrouter import OpenRouterRuntime
+from .memory.service import MemoryService
 from .store.knowledge import UnifiedKnowledgeStore
 from .store.vector import KnowledgeBase
 
@@ -44,6 +45,7 @@ class PersonalAssistantEngine:
         self._interest_agent: Optional[InterestAgent] = None
         self._brainstorming_agent: Optional[BrainstormingAgent] = None
         self._research_agent: Optional[Any] = None
+        self._memory: Optional[MemoryService] = None
         self._question_counter: dict[str, int] = {}
         self._question_batch_buffer: dict[str, list[str]] = {}
 
@@ -123,6 +125,10 @@ class PersonalAssistantEngine:
         )
         self._engine.register_agent("brainstorm", self._brainstorming_agent)
         logger.info("        ✓ Brainstorming (orchestrator) Agent ready")
+
+        # Persistent memory service (recall before / write after each chat turn).
+        self._memory = MemoryService(store=self._knowledge_store, llm=self._llm)
+        logger.info("        ✓ Memory service ready")
 
         logger.info("[6/6] Engine startup complete")
         logger.info("=" * 60)
@@ -266,8 +272,14 @@ class PersonalAssistantEngine:
             )
             await self._knowledge_store.increment_user_question_count(user)
 
+        # Recall relevant memory and inject it into this turn.
+        memory_context = None
+        if self._memory:
+            recall = await self._memory.recall(query, user_id=user)
+            memory_context = recall.context or None
+
         result = await self._brainstorming_agent.answer(
-            query, user_id=user, thread_id=session_id
+            query, user_id=user, thread_id=session_id, memory_context=memory_context
         )
 
         if self._knowledge_store:
@@ -277,6 +289,10 @@ class PersonalAssistantEngine:
                 content=result.text,
                 metadata={"type": "answer", "citations": result.citations},
             )
+
+        # Write durable facts/preferences learned this turn back to memory.
+        if self._memory:
+            await self._memory.write(query, result.text, user_id=user, session_id=session_id)
 
         logger.debug(f"Chat turn completed ({len(result.text)} chars)")
         return result.text

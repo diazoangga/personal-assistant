@@ -252,6 +252,22 @@ async def delete_session(session_id: str) -> dict[str, Any]:
     return {"session_id": session_id, "knowledge_entries_deleted": deleted}
 
 
+@router.get("/memory")
+async def memory(
+    scope: Optional[str] = Query(None, description="core | semantic | procedural"),
+    limit: int = Query(200, ge=1, le=1000),
+) -> list[dict[str, Any]]:
+    """What the assistant remembers, for the Memory inspector."""
+    return await get_store().get_memory(scope=scope, limit=limit)
+
+
+@router.delete("/memory/{memory_id}")
+async def forget_memory(memory_id: int) -> dict[str, Any]:
+    """Forget a single memory entry."""
+    await get_store().delete_memory(memory_id)
+    return {"ok": True, "id": memory_id}
+
+
 @router.get("/activity")
 async def activity(limit: int = Query(50, ge=1, le=500)) -> list[dict[str, Any]]:
     return await get_store()._db.fetchall(

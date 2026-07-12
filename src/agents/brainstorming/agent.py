@@ -78,12 +78,20 @@ class BrainstormingAgent:
         )
 
     async def answer(
-        self, query: str, user_id: str = "cli", thread_id: Optional[str] = None
+        self,
+        query: str,
+        user_id: str = "cli",
+        thread_id: Optional[str] = None,
+        memory_context: Optional[str] = None,
     ) -> BrainstormAnswer:
-        """One-shot Q&A entry point, used by core/engine.py::_handle_ask."""
+        """One-shot Q&A entry point. `memory_context`, if given, is injected into
+        the system prompt so recalled memory shapes the turn."""
         thread_id = thread_id or f"ask-{uuid.uuid4().hex[:8]}"
         deps = self._build_deps(user_id, thread_id)
-        graph = build_graph(self.chat_llm, self.reasoning_llm, deps, _SYSTEM_PROMPT)
+        system_prompt = _SYSTEM_PROMPT
+        if memory_context:
+            system_prompt = f"{_SYSTEM_PROMPT}\n\n## Memory\n{memory_context}"
+        graph = build_graph(self.chat_llm, self.reasoning_llm, deps, system_prompt)
 
         state = initial_state(
             query, user_id=user_id, thread_id=thread_id, max_iterations=self.max_iterations
