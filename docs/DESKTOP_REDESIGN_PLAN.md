@@ -18,6 +18,13 @@ orchestrator. **D3** implement Opportunities + Digest comprehensively. **D4** sp
 sections into the desktop repo's `docs/` after approval. **D5** trace at full granularity,
 including LLM sub-calls.
 
+> **Implementation status (2026-07-12):** P0–P5 implemented on branch
+> `feat/desktop-redesign` in both repos. Backend: tracing (`src/observability`), memory
+> (`src/memory`), workers (`src/workers`), opportunity/digest agents, unified `/chat`,
+> and the API/schema changes (Alembic migrations applied). Desktop: single Chat with inline
+> trace timeline, Memory panel, dashboard top panel, Observatory design tokens. D4 UI split
+> lives in `personal-assistant-desktop/docs/features/redesign.md`.
+
 ---
 
 ## 1. Executive summary
