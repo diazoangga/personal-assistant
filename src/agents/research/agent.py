@@ -24,7 +24,7 @@ from src.agents.research.skills.summarization import summarize_run
 from src.agents.research.tools.arxiv_connector import ArxivConnector
 from src.agents.research.tools.openalex_connector import OpenAlexConnector
 from src.agents.research.tools.semantic_scholar import SemanticScholarConnector
-from src.store.knowledge import UnifiedKnowledgeStore, compute_citation_id
+from src.store.knowledge import UnifiedKnowledgeStore, compute_citation_id, compute_concept_id
 
 logger = logging.getLogger(__name__)
 
@@ -217,13 +217,15 @@ class ResearchAgent:
 
                 concept_ids = {}
                 for entity in entity_result.entities:
+                    concept_id = compute_concept_id(entity.name, entity.category)
                     concept_dict = {
+                        "id": concept_id,
                         "label": entity.name,
                         "category": entity.category,
                         "description": entity.description,
                         "source": "research",
                     }
-                    concept_id = await self.store.upsert_concept(concept_dict)
+                    await self.store.upsert_concept(concept_dict)
                     concept_ids[entity.name] = (concept_id, entity.category)
                     concepts_by_name[entity.name] = (concept_id, entity.category, concept_dict)
 

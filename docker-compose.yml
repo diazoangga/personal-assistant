@@ -6,12 +6,12 @@ services:
     image: postgres:15-alpine
     container_name: personal-assistant-postgres
     environment:
-      POSTGRES_USER: ${DB_POSTGRESQL_USER:-pa_user}
-      POSTGRES_PASSWORD: ${DB_POSTGRESQL_PASSWORD:-secure_password}
-      POSTGRES_DB: ${DB_POSTGRESQL_DATABASE:-personal_assistant}
+      POSTGRES_USER: pa_user
+      POSTGRES_PASSWORD: secure_password
+      POSTGRES_DB: personal_assistant
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
     ports:
-      - "${DB_POSTGRESQL_PORT:-5432}:5432"
+      - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     command:
@@ -19,7 +19,7 @@ services:
       - "-c"
       - "password_encryption=scram-sha-256"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_POSTGRESQL_USER:-pa_user}"]
+      test: ["CMD-SHELL", "pg_isready -U pa_user -d personal_assistant"]
       interval: 10s
       timeout: 5s
       retries: 5

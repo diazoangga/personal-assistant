@@ -289,6 +289,7 @@ class UnifiedKnowledgeStore:
                 FOREIGN KEY (target_id) REFERENCES concepts(id)
             )
         """)
+        await self._add_column_if_missing("concept_relationships", "evidence", "evidence TEXT")
         
         # ===== CROSS-REFERENCE TABLES =====
         
@@ -594,7 +595,12 @@ class UnifiedKnowledgeStore:
     # ========== CONCEPT RELATIONSHIP / GRAPH TRAVERSAL METHODS ==========
 
     async def add_concept_relationship(
-        self, source_id: str, target_id: str, relation_type: str, weight: float = 1.0
+        self,
+        source_id: str,
+        target_id: str,
+        relation_type: str,
+        weight: float = 1.0,
+        evidence: str = "",
     ) -> None:
         """Insert or update a relationship edge between two concepts."""
         row = await self._db.fetchone(
@@ -603,16 +609,16 @@ class UnifiedKnowledgeStore:
         )
         if row:
             await self._db.execute(
-                "UPDATE concept_relationships SET weight = ? WHERE id = ?",
-                (weight, row["id"]),
+                "UPDATE concept_relationships SET weight = ?, evidence = ? WHERE id = ?",
+                (weight, evidence, row["id"]),
             )
         else:
             await self._db.execute(
                 """
-                INSERT INTO concept_relationships (source_id, target_id, relation_type, weight)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO concept_relationships (source_id, target_id, relation_type, weight, evidence)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (source_id, target_id, relation_type, weight),
+                (source_id, target_id, relation_type, weight, evidence),
             )
         await self._db.commit()
 

@@ -13,6 +13,7 @@ from typing import AsyncGenerator
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
+from websockets.exceptions import ConnectionClosed
 
 from .deps import get_hub, require_auth
 
@@ -53,7 +54,7 @@ async def stream_events_ws(websocket: WebSocket, job_id: str) -> None:
             return
         async for event in hub.stream(job_id):
             await websocket.send_json(event)
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, ConnectionClosed):
         logger.debug("ws client disconnected for job %s", job_id)
     except Exception as exc:  # pragma: no cover - defensive
         logger.error("ws error for job %s: %s", job_id, exc)
