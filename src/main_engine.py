@@ -12,6 +12,7 @@ from .core.commands import Command
 from .core.engine import Engine
 from .ingest.pipeline import IngestPipeline
 from .llm.openrouter import OpenRouterRuntime
+from .memory.service import MemoryService
 from .store.knowledge import UnifiedKnowledgeStore
 from .store.vector import KnowledgeBase
 
@@ -44,6 +45,9 @@ class PersonalAssistantEngine:
         self._interest_agent: Optional[InterestAgent] = None
         self._brainstorming_agent: Optional[BrainstormingAgent] = None
         self._research_agent: Optional[Any] = None
+        self._memory: Optional[MemoryService] = None
+        self._opportunity_agent: Optional[Any] = None
+        self._digest_agent: Optional[Any] = None
         self._question_counter: dict[str, int] = {}
         self._question_batch_buffer: dict[str, list[str]] = {}
 
@@ -103,15 +107,7 @@ class PersonalAssistantEngine:
         self._engine.register_agent("interest", self._interest_agent)
         logger.info("        ✓ Interest Agent ready")
 
-        # Initialize Brainstorming Agent
-        logger.info("      • Initializing Brainstorming Agent...")
-        self._brainstorming_agent = BrainstormingAgent(
-            store=self._knowledge_store, llm=self._llm, config=self.config
-        )
-        self._engine.register_agent("brainstorm", self._brainstorming_agent)
-        logger.info("        ✓ Brainstorming Agent ready")
-
-        # Initialize Research Agent
+        # Initialize Research Agent first — the orchestrator delegates to it as a tool.
         logger.info("      • Initializing Research Agent...")
         from .agents.research.agent import ResearchAgent
 
@@ -120,6 +116,29 @@ class PersonalAssistantEngine:
         )
         self._engine.register_agent("research", self._research_agent)
         logger.info("        ✓ Research Agent ready")
+
+        # Initialize Brainstorming Agent (the conversational orchestrator).
+        logger.info("      • Initializing Brainstorming (orchestrator) Agent...")
+        self._brainstorming_agent = BrainstormingAgent(
+            store=self._knowledge_store,
+            llm=self._llm,
+            config=self.config,
+            research_agent=self._research_agent,
+        )
+        self._engine.register_agent("brainstorm", self._brainstorming_agent)
+        logger.info("        ✓ Brainstorming (orchestrator) Agent ready")
+
+        # Persistent memory service (recall before / write after each chat turn).
+        self._memory = MemoryService(store=self._knowledge_store, llm=self._llm)
+        logger.info("        ✓ Memory service ready")
+
+        # Proactive sub-agents (also driven by background workers).
+        from .agents.opportunity.agent import OpportunityAgent
+        from .agents.digest.agent import DigestAgent
+
+        self._opportunity_agent = OpportunityAgent(store=self._knowledge_store, llm=self._llm)
+        self._digest_agent = DigestAgent(store=self._knowledge_store, llm=self._llm)
+        logger.info("        ✓ Opportunity + Digest agents ready")
 
         logger.info("[6/6] Engine startup complete")
         logger.info("=" * 60)
@@ -239,6 +258,84 @@ class PersonalAssistantEngine:
         result = await self._brainstorming_agent.answer(topic, user_id=user)
         logger.debug(f"Brainstorming completed ({len(result.text)} chars)")
         return result.text
+
+    async def chat(
+        self, query: str, user: str = "local", session_id: Optional[str] = None
+    ) -> str:
+        """Unified conversational entrypoint — routes every turn through the
+        orchestrator (Brainstorming agent), which decides whether to search the
+        knowledge base, hit the web, or delegate to the Research sub-agent. Both
+        user and assistant turns are persisted so the session replays.
+        """
+        import uuid
+
+        assert self._brainstorming_agent is not None
+        if not session_id:
+            session_id = f"{user}-{uuid.uuid4().hex[:8]}"
+
+        logger.info(f"Chat turn (session={session_id}): {query[:50]}...")
+
+        if self._knowledge_store:
+            await self._knowledge_store.get_or_create_session(session_id, user, kind="chat")
+            await self._knowledge_store.add_conversation_turn(
+                session_id=session_id, role="user", content=query, metadata={"type": "question"}
+            )
+            await self._knowledge_store.increment_user_question_count(user)
+
+        # Recall relevant memory and inject it into this turn.
+        memory_context = None
+        if self._memory:
+            recall = await self._memory.recall(query, user_id=user)
+            memory_context = recall.context or None
+
+        result = await self._brainstorming_agent.answer(
+            query, user_id=user, thread_id=session_id, memory_context=memory_context
+        )
+
+        if self._knowledge_store:
+            await self._knowledge_store.add_conversation_turn(
+                session_id=session_id,
+                role="assistant",
+                content=result.text,
+                metadata={"type": "answer", "citations": result.citations},
+            )
+
+        # Write durable facts/preferences learned this turn back to memory.
+        if self._memory:
+            await self._memory.write(query, result.text, user_id=user, session_id=session_id)
+
+        logger.debug(f"Chat turn completed ({len(result.text)} chars)")
+        return result.text
+
+    async def synthesize_opportunities(self, limit: int = 5) -> list[dict[str, Any]]:
+        """Run the Opportunity Agent to generate proactive recommendations."""
+        assert self._opportunity_agent is not None
+        return await self._opportunity_agent.synthesize(limit=limit)
+
+    async def get_digest(self, day: Optional[str] = None) -> dict[str, Any]:
+        """Assemble today's digest briefing."""
+        assert self._digest_agent is not None
+        return await self._digest_agent.make_digest(day)
+
+    async def auto_research_due_interests(self, threshold: float = 0.5) -> str:
+        """Background trigger: research the strongest interest not yet covered.
+
+        Picks the single highest-strength interest above `threshold` that has no
+        research run yet, and runs the pipeline for it. Returns a summary string.
+        """
+        assert self._research_agent is not None and self._knowledge_store is not None
+        interests = await self._knowledge_store.get_interests(min_strength=threshold)
+        for interest in interests:
+            runs = await self._knowledge_store.get_research_runs(topic=interest["label"], limit=1)
+            if not runs:
+                result = await self._research_agent.research(
+                    interest["label"], depth="shallow", trigger_source="interest_trigger"
+                )
+                return (
+                    f"Auto-researched '{interest['label']}': "
+                    f"{result.new_papers} papers, {result.new_concepts} concepts."
+                )
+        return "No interests due for auto-research."
 
     async def research(self, topic: str, depth: int = 2, user: str = "cli") -> str:
         """Research a topic using the Research Agent (citation graph + knowledge graph)."""

@@ -14,6 +14,7 @@ from typing import Any, Optional
 from langchain_openai import ChatOpenAI
 
 from ...core.events import Message, Result
+from ...observability.tracer import trace_step
 from ...store.knowledge import UnifiedKnowledgeStore
 from .graph import build_graph
 from .state import initial_state
@@ -39,9 +40,11 @@ class BrainstormingAgent:
         llm: Any,
         config: dict[str, Any],
         chat_llm: Optional[Any] = None,
+        research_agent: Optional[Any] = None,
     ):
         self.store = store
         self.reasoning_llm = llm  # OpenRouterRuntime, shared with the rest of the engine
+        self.research_agent = research_agent  # delegated to by the launch_research tool
 
         llm_config = config.get("llm", {})
         brainstorm_config = config.get("agents", {}).get("brainstorming", {})
@@ -71,20 +74,30 @@ class BrainstormingAgent:
             thread_id=thread_id,
             turn=TurnContext(),
             tavily_api_key=self.tavily_api_key,
+            research_agent=self.research_agent,
         )
 
     async def answer(
-        self, query: str, user_id: str = "cli", thread_id: Optional[str] = None
+        self,
+        query: str,
+        user_id: str = "cli",
+        thread_id: Optional[str] = None,
+        memory_context: Optional[str] = None,
     ) -> BrainstormAnswer:
-        """One-shot Q&A entry point, used by core/engine.py::_handle_ask."""
+        """One-shot Q&A entry point. `memory_context`, if given, is injected into
+        the system prompt so recalled memory shapes the turn."""
         thread_id = thread_id or f"ask-{uuid.uuid4().hex[:8]}"
         deps = self._build_deps(user_id, thread_id)
-        graph = build_graph(self.chat_llm, self.reasoning_llm, deps, _SYSTEM_PROMPT)
+        system_prompt = _SYSTEM_PROMPT
+        if memory_context:
+            system_prompt = f"{_SYSTEM_PROMPT}\n\n## Memory\n{memory_context}"
+        graph = build_graph(self.chat_llm, self.reasoning_llm, deps, system_prompt)
 
         state = initial_state(
             query, user_id=user_id, thread_id=thread_id, max_iterations=self.max_iterations
         )
-        final_state = await graph.ainvoke(state)
+        async with trace_step("agent", "orchestrator", detail=query[:80]):
+            final_state = await graph.ainvoke(state)
 
         text = _last_text(final_state)
         citations = [f"{s.get('title', '')} ({s.get('url', '')})" for s in deps.turn.gathered_sources]
@@ -102,7 +115,8 @@ class BrainstormingAgent:
         state = initial_state(
             text_in, user_id=user_id, thread_id=thread_id, max_iterations=self.max_iterations
         )
-        final_state = await graph.ainvoke(state)
+        async with trace_step("agent", "orchestrator", detail=text_in[:80]):
+            final_state = await graph.ainvoke(state)
 
         text = _last_text(final_state)
         citations = [f"{s.get('title', '')} ({s.get('url', '')})" for s in deps.turn.gathered_sources]

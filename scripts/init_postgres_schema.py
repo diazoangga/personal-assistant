@@ -154,6 +154,7 @@ DDL_STATEMENTS = [
         target_id TEXT NOT NULL,
         relation_type TEXT NOT NULL,
         weight DOUBLE PRECISION DEFAULT 1.0,
+        evidence TEXT,
         FOREIGN KEY (source_id) REFERENCES concepts(id),
         FOREIGN KEY (target_id) REFERENCES concepts(id)
     )

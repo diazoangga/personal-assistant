@@ -1,6 +1,6 @@
 # Personal Assistant Makefile
 
-.PHONY: help deps dev api-dev test test-cov lint typecheck format clean migration docker-up docker-down docs
+.PHONY: help deps dev api-dev test test-cov lint typecheck format clean migration migration-create migration-down migration-history docker-up docker-down docs
 
 # Default target
 help:
@@ -24,9 +24,12 @@ help:
 	@echo "  test-watch    Run tests in watch mode"
 	@echo ""
 	@echo "Database:"
-	@echo "  migration     Run database migrations"
-	@echo "  docker-up     Start Qdrant database"
-	@echo "  docker-down   Stop Qdrant database"
+	@echo "  migration          Apply PostgreSQL migrations (alembic upgrade head)"
+	@echo "  migration-create   Create a new migration: make migration-create name=\"add foo\""
+	@echo "  migration-down     Revert the last migration"
+	@echo "  migration-history  Show migration history"
+	@echo "  docker-up     Start Postgres + Qdrant"
+	@echo "  docker-down   Stop Postgres + Qdrant"
 	@echo ""
 	@echo "Documentation:"
 	@echo "  docs          Generate documentation"
@@ -97,23 +100,34 @@ check-all: lint format-check typecheck test
 
 # Database
 migration:
-	@echo "Running database migrations..."
-	@echo "Note: Migrations handled automatically by storage layer initialization"
-	@echo "To reset databases, delete files in ./data/ directory"
+	@echo "Applying PostgreSQL migrations (alembic upgrade head)..."
+	poetry run alembic upgrade head
+
+migration-create:
+	@echo "Creating new migration: $(name)"
+	poetry run alembic revision -m "$(name)"
+
+migration-down:
+	@echo "Reverting last PostgreSQL migration..."
+	poetry run alembic downgrade -1
+
+migration-history:
+	@echo "Migration history:"
+	poetry run alembic history --verbose
 
 migrate-reset:
-	@echo "Resetting databases..."
+	@echo "Resetting SQLite database..."
 	rm -rf ./data/*.db
-	@echo "Databases reset. They will be recreated on next run."
+	@echo "SQLite reset. It will be recreated on next run."
 
 # Docker
 docker-up:
-	@echo "Starting Qdrant database..."
+	@echo "Starting Postgres + Qdrant..."
 	docker compose up -d
-	@echo "Qdrant started on http://localhost:6333"
+	@echo "Postgres started on localhost:5432, Qdrant on http://localhost:6333"
 
 docker-down:
-	@echo "Stopping Qdrant database..."
+	@echo "Stopping Postgres + Qdrant..."
 	docker compose down
 
 docker-logs:

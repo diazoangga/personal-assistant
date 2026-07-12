@@ -12,14 +12,14 @@ import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
+from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from . import hub as hub_mod
-from .deps import get_engine, get_hub, get_store, get_user, require_auth
+from .deps import get_engine, get_hub, get_store, get_user, get_workers, require_auth
 from .models import (
-    AskRequest,
-    BrainstormRequest,
+    ChatRequest,
     FeedbackRequest,
     JobStarted,
     ResearchRequest,
@@ -43,36 +43,32 @@ def _normalize_depth(depth) -> int:
     return 3
 
 
-@router.post("/ask", response_model=JobStarted)
-async def ask(req: AskRequest) -> JobStarted:
+@router.post("/chat", response_model=JobStarted)
+async def chat(req: ChatRequest) -> JobStarted:
+    """Unified conversational entrypoint. Routes every turn through the
+    orchestrator (Brainstorming agent), which decides whether to search the KB,
+    hit the web, or delegate to the Research sub-agent — all visible in the trace.
+    Supersedes the removed /ask and /brainstorm endpoints.
+    """
     engine = get_engine()
     hub = get_hub()
     user = get_user()
     # Ensure a stable session id so the desktop "Sessions" view can group turns.
     session_id = req.session_id or f"{user}-{uuid.uuid4().hex[:8]}"
 
-    rec = hub.create("ask")
-    coro = engine.ask(req.query, user=user, session_id=session_id)
+    rec = hub.create("chat")
+    coro = engine.chat(req.text, user=user, session_id=session_id)
 
     async def _extra() -> dict:
         return {"session_id": session_id}
 
     asyncio.create_task(
-        hub_mod.run_text_job(hub, rec.job_id, "ask", coro, result_extra=_extra)
+        hub_mod.run_text_job(
+            hub, rec.job_id, "chat", coro,
+            session_id=session_id, store=get_store(), result_extra=_extra,
+        )
     )
-    return JobStarted(job_id=rec.job_id, kind="ask")
-
-
-@router.post("/brainstorm", response_model=JobStarted)
-async def brainstorm(req: BrainstormRequest) -> JobStarted:
-    engine = get_engine()
-    hub = get_hub()
-    user = get_user()
-
-    rec = hub.create("brainstorm")
-    coro = engine.brainstorm(req.text, user=user)
-    asyncio.create_task(hub_mod.run_text_job(hub, rec.job_id, "brainstorm", coro))
-    return JobStarted(job_id=rec.job_id, kind="brainstorm")
+    return JobStarted(job_id=rec.job_id, kind="chat")
 
 
 @router.post("/research", response_model=JobStarted)
@@ -106,7 +102,9 @@ async def research(req: ResearchRequest) -> JobStarted:
         }
 
     asyncio.create_task(
-        hub_mod.run_text_job(hub, rec.job_id, "research", coro, result_extra=_extra)
+        hub_mod.run_text_job(
+            hub, rec.job_id, "research", coro, store=store, result_extra=_extra
+        )
     )
     return JobStarted(job_id=rec.job_id, kind="research")
 
@@ -135,3 +133,43 @@ async def feedback(req: FeedbackRequest) -> JobStarted:
 
     asyncio.create_task(hub_mod.run_text_job(hub, rec.job_id, "feedback", _do()))
     return JobStarted(job_id=rec.job_id, kind="feedback")
+
+
+@router.post("/opportunities/synthesize", response_model=JobStarted)
+async def synthesize_opportunities() -> JobStarted:
+    """Run the Opportunity Agent now as a tracked job."""
+    engine = get_engine()
+    hub = get_hub()
+    rec = hub.create("opportunities")
+
+    async def _do() -> str:
+        created = await engine.synthesize_opportunities()
+        return f"Synthesized {len(created)} opportunity(ies)."
+
+    asyncio.create_task(
+        hub_mod.run_text_job(hub, rec.job_id, "opportunities", _do(), store=get_store())
+    )
+    return JobStarted(job_id=rec.job_id, kind="opportunities")
+
+
+@router.post("/opportunities/{opportunity_id}/{action}")
+async def update_opportunity(opportunity_id: str, action: str) -> dict[str, Any]:
+    """Save or dismiss an opportunity."""
+    status_map = {"save": "saved", "dismiss": "dismissed"}
+    if action not in status_map:
+        raise HTTPException(status_code=400, detail="action must be 'save' or 'dismiss'")
+    await get_store().set_opportunity_status(opportunity_id, status_map[action])
+    return {"ok": True, "id": opportunity_id, "status": status_map[action]}
+
+
+@router.post("/workers/{name}/run")
+async def run_worker(name: str) -> dict[str, Any]:
+    """Trigger a background worker immediately; returns its job_id to stream."""
+    workers = get_workers()
+    if workers is None:
+        raise HTTPException(status_code=503, detail="worker manager not available")
+    try:
+        job_id = await workers.run_worker(name)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"unknown worker: {name}")
+    return {"job_id": job_id, "worker": name}

@@ -24,7 +24,8 @@ from src.agents.research.skills.summarization import summarize_run
 from src.agents.research.tools.arxiv_connector import ArxivConnector
 from src.agents.research.tools.openalex_connector import OpenAlexConnector
 from src.agents.research.tools.semantic_scholar import SemanticScholarConnector
-from src.store.knowledge import UnifiedKnowledgeStore, compute_citation_id
+from src.observability.tracer import emit_progress, trace_step
+from src.store.knowledge import UnifiedKnowledgeStore, compute_citation_id, compute_concept_id
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,28 @@ class ResearchAgent:
         self.entity_extraction_max = self.config.get("entity_extraction_max", 20)
 
     async def research(
+        self,
+        topic: str,
+        *,
+        interest_id: Optional[str] = None,
+        depth: Optional[Literal["shallow", "normal", "deep"]] = None,
+        trigger_source: str = "manual",
+        publish: Optional[Any] = None,
+        job_id: Optional[str] = None,
+    ) -> ResearchResult:
+        """Run the pipeline inside an 'agent' trace span so its steps and LLM
+        calls nest under a single research node in the trace tree."""
+        async with trace_step("agent", "research", detail=topic[:80]):
+            return await self._run_pipeline(
+                topic,
+                interest_id=interest_id,
+                depth=depth,
+                trigger_source=trigger_source,
+                publish=publish,
+                job_id=job_id,
+            )
+
+    async def _run_pipeline(
         self,
         topic: str,
         *,
@@ -121,6 +144,7 @@ class ResearchAgent:
                 )
 
             logger.info(f"[2/8] SEED: Searching sources (depth={depth})...")
+            await emit_progress("seed", "Searching sources…", 0.2)
             sources = self._prioritize_sources(topic, depth)
             logger.info(f"      Sources: {', '.join(sources)}")
             papers_by_id = {}
@@ -159,6 +183,7 @@ class ResearchAgent:
 
             # Step 3: EXPAND — citation frontier (BFS, novelty-gated)
             logger.info(f"[3/8] EXPAND: Following citation frontier (max_depth={self.max_citation_depth})...")
+            await emit_progress("expand", "Following citation frontier…", 0.4)
             frontier_papers = {}
             if depth in ("normal", "deep"):
                 frontier_papers = await self._expand_citations(
@@ -194,6 +219,7 @@ class ResearchAgent:
 
             # Step 5: EXTRACT — entity + relation extraction → concept graph
             logger.info(f"[5/8] EXTRACT: Mining concepts and relationships...")
+            await emit_progress("extract", "Mining concepts and relationships…", 0.6)
             concepts_by_name = {}
             concept_edge_count = 0
 
@@ -217,13 +243,15 @@ class ResearchAgent:
 
                 concept_ids = {}
                 for entity in entity_result.entities:
+                    concept_id = compute_concept_id(entity.name, entity.category)
                     concept_dict = {
+                        "id": concept_id,
                         "label": entity.name,
                         "category": entity.category,
                         "description": entity.description,
                         "source": "research",
                     }
-                    concept_id = await self.store.upsert_concept(concept_dict)
+                    await self.store.upsert_concept(concept_dict)
                     concept_ids[entity.name] = (concept_id, entity.category)
                     concepts_by_name[entity.name] = (concept_id, entity.category, concept_dict)
 
@@ -301,6 +329,7 @@ class ResearchAgent:
 
             # Step 7 & 8: PERSIST — record run deltas & SUMMARIZE
             logger.info(f"[7/8] PERSIST: Recording research run...")
+            await emit_progress("persist", "Recording research run…", 0.9)
             summary_text = ""
             if new_papers:
                 logger.info(f"[8/8] SUMMARIZE: Generating summary...")

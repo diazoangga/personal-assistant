@@ -10,14 +10,9 @@ from pydantic import BaseModel, Field
 # --------------------------------------------------------------------------- #
 # Command requests (POST → job)
 # --------------------------------------------------------------------------- #
-class AskRequest(BaseModel):
-    query: str = Field(..., description="Question to ask")
+class ChatRequest(BaseModel):
+    text: str = Field(..., description="The user's message to the assistant")
     session_id: Optional[str] = Field(None, description="Conversation/session id to append to")
-
-
-class BrainstormRequest(BaseModel):
-    text: str = Field(..., description="Topic or prompt to brainstorm")
-    session_id: Optional[str] = Field(None, description="Session id (reserved; one-shot for now)")
 
 
 class ResearchRequest(BaseModel):
@@ -39,7 +34,7 @@ class FeedbackRequest(BaseModel):
 # --------------------------------------------------------------------------- #
 class JobStarted(BaseModel):
     job_id: str = Field(..., description="Stream this id via /events or /ws/events")
-    kind: str = Field(..., description="ask | brainstorm | research | feedback")
+    kind: str = Field(..., description="chat | research | feedback")
 
 
 class HealthResponse(BaseModel):

@@ -17,9 +17,38 @@ import httpx
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
+from ...observability.tracer import trace_step
 from ...store.knowledge import UnifiedKnowledgeStore, compute_concept_id
 
 logger = logging.getLogger(__name__)
+
+
+def _arg_summary(kwargs: dict[str, Any]) -> str:
+    """Short one-line summary of tool args for the trace detail field."""
+    parts = []
+    for k, v in kwargs.items():
+        s = str(v).replace("\n", " ")
+        if len(s) > 40:
+            s = s[:37] + "…"
+        parts.append(f"{k}={s}")
+    return ", ".join(parts)[:200]
+
+
+def _traced_tool(tool: StructuredTool) -> StructuredTool:
+    """Wrap a tool so each invocation records a 'tool' trace span."""
+    inner = tool.coroutine
+    name = tool.name
+
+    async def _run(**kwargs: Any) -> Any:
+        async with trace_step("tool", name, detail=_arg_summary(kwargs)):
+            return await inner(**kwargs)
+
+    return StructuredTool.from_function(
+        coroutine=_run,
+        name=name,
+        description=tool.description,
+        args_schema=tool.args_schema,
+    )
 
 # Strength policy for register_interest, per source of the signal.
 INTEREST_STRENGTH_BY_SOURCE = {
@@ -54,20 +83,28 @@ class ToolDeps:
     thread_id: str
     turn: TurnContext
     tavily_api_key: Optional[str] = None
+    research_agent: Any = None  # ResearchAgent — delegated to by the launch_research tool
 
 
 def get_available_tools(deps: ToolDeps) -> list[StructuredTool]:
-    """Build the 9 capability tools bound to this turn's dependencies."""
+    """Build the 9 capability tools bound to this turn's dependencies.
+
+    Each tool is wrapped so its invocation records a 'tool' trace span
+    (see src/observability/tracer.py)."""
     return [
-        _build_web_search(deps),
-        _build_search_knowledge_base(deps),
-        _build_register_interest(deps),
-        _build_show_research_graph(deps),
-        _build_register_knowledge(deps),
-        _build_deep_research(deps),
-        _build_research_documentation(deps),
-        _build_research_gap_analysis(deps),
-        _build_solution_proposal(deps),
+        _traced_tool(t)
+        for t in (
+            _build_web_search(deps),
+            _build_search_knowledge_base(deps),
+            _build_register_interest(deps),
+            _build_show_research_graph(deps),
+            _build_register_knowledge(deps),
+            _build_deep_research(deps),
+            _build_launch_research(deps),
+            _build_research_documentation(deps),
+            _build_research_gap_analysis(deps),
+            _build_solution_proposal(deps),
+        )
     ]
 
 
@@ -378,6 +415,47 @@ questions. Be concise but substantive."""
             "knowledge graph."
         ),
         args_schema=DeepResearchArgs,
+    )
+
+
+# ========== 6b. launch_research (sub-agent delegation) ==========
+
+
+class LaunchResearchArgs(BaseModel):
+    topic: str = Field(description="Topic to research deeply via the citation-graph pipeline")
+    depth: str = Field(
+        default="normal",
+        description="'shallow', 'normal', or 'deep' — controls breadth of the citation search",
+    )
+
+
+def _build_launch_research(deps: ToolDeps) -> StructuredTool:
+    async def _run(topic: str, depth: str = "normal") -> str:
+        logger.info(f"[Tool] Delegating to Research sub-agent: '{topic}' (depth={depth})")
+        if deps.research_agent is None:
+            return "The deep research sub-agent is not available in this context."
+        if depth not in ("shallow", "normal", "deep"):
+            depth = "normal"
+        result = await deps.research_agent.research(
+            topic, depth=depth, trigger_source="chat"
+        )
+        return (
+            f"Deep research on '{topic}' complete: {result.new_papers} new papers, "
+            f"{result.new_concepts} new concepts, {result.new_edges} relationships added "
+            f"to the knowledge graph.\n\n{result.summary}"
+        )
+
+    return StructuredTool.from_function(
+        coroutine=_run,
+        name="launch_research",
+        description=(
+            "Delegate to the deep Research sub-agent: runs the full citation-graph "
+            "pipeline (searches papers, follows citations, extracts concepts into the "
+            "knowledge graph, synthesizes findings). Use for substantial research "
+            "requests where building the knowledge graph matters; heavier and slower "
+            "than deep_research, which only summarizes web + existing knowledge."
+        ),
+        args_schema=LaunchResearchArgs,
     )
 
 

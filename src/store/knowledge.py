@@ -183,9 +183,11 @@ class UnifiedKnowledgeStore:
                 source TEXT,
                 url TEXT,
                 created_at TEXT NOT NULL,
-                metadata TEXT
+                metadata TEXT,
+                status TEXT DEFAULT 'new'
             )
         """)
+        await self._add_column_if_missing("opportunities", "status", "status TEXT DEFAULT 'new'")
         
         await self._db.execute("""
             CREATE TABLE IF NOT EXISTS activity_log (
@@ -289,6 +291,7 @@ class UnifiedKnowledgeStore:
                 FOREIGN KEY (target_id) REFERENCES concepts(id)
             )
         """)
+        await self._add_column_if_missing("concept_relationships", "evidence", "evidence TEXT")
         
         # ===== CROSS-REFERENCE TABLES =====
         
@@ -418,7 +421,56 @@ class UnifiedKnowledgeStore:
                 updated_at TEXT NOT NULL
             )
         """)
-        
+
+        # ===== OBSERVABILITY (trace spans) =====
+
+        await self._db.execute("""
+            CREATE TABLE IF NOT EXISTS agent_traces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                span_id TEXT NOT NULL,
+                parent_span TEXT,
+                session_id TEXT,
+                job_id TEXT,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'ok',
+                detail TEXT,
+                duration_ms INTEGER,
+                tokens_in INTEGER,
+                tokens_out INTEGER,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+        # ===== PERSISTENT MEMORY (core / semantic / procedural) =====
+
+        await self._db.execute("""
+            CREATE TABLE IF NOT EXISTS agent_memory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope TEXT NOT NULL,
+                content TEXT NOT NULL,
+                dedup_key TEXT NOT NULL,
+                source_session TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(scope, dedup_key)
+            )
+        """)
+
+        # ===== BACKGROUND WORKER RUN HISTORY =====
+
+        await self._db.execute("""
+            CREATE TABLE IF NOT EXISTS worker_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                worker TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'running',
+                detail TEXT,
+                job_id TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            )
+        """)
+
         # Create indexes for performance
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_interests_strength ON interests(strength)")
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_interests_label ON interests(label)")
@@ -437,6 +489,8 @@ class UnifiedKnowledgeStore:
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_conversation_turns_session ON conversation_turns(session_id)")
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_entries_user ON knowledge_entries(user_id)")
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_entries_quality ON knowledge_entries(quality_score DESC)")
+        await self._db.execute("CREATE INDEX IF NOT EXISTS idx_agent_traces_session ON agent_traces(session_id)")
+        await self._db.execute("CREATE INDEX IF NOT EXISTS idx_agent_traces_job ON agent_traces(job_id)")
         
         await self._db.commit()
 
@@ -594,7 +648,12 @@ class UnifiedKnowledgeStore:
     # ========== CONCEPT RELATIONSHIP / GRAPH TRAVERSAL METHODS ==========
 
     async def add_concept_relationship(
-        self, source_id: str, target_id: str, relation_type: str, weight: float = 1.0
+        self,
+        source_id: str,
+        target_id: str,
+        relation_type: str,
+        weight: float = 1.0,
+        evidence: str = "",
     ) -> None:
         """Insert or update a relationship edge between two concepts."""
         row = await self._db.fetchone(
@@ -603,16 +662,16 @@ class UnifiedKnowledgeStore:
         )
         if row:
             await self._db.execute(
-                "UPDATE concept_relationships SET weight = ? WHERE id = ?",
-                (weight, row["id"]),
+                "UPDATE concept_relationships SET weight = ?, evidence = ? WHERE id = ?",
+                (weight, evidence, row["id"]),
             )
         else:
             await self._db.execute(
                 """
-                INSERT INTO concept_relationships (source_id, target_id, relation_type, weight)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO concept_relationships (source_id, target_id, relation_type, weight, evidence)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (source_id, target_id, relation_type, weight),
+                (source_id, target_id, relation_type, weight, evidence),
             )
         await self._db.commit()
 
@@ -1184,17 +1243,23 @@ class UnifiedKnowledgeStore:
         await self._db.commit()
 
     async def get_or_create_session(
-        self, 
-        session_id: str, 
-        user_id: str = "cli"
+        self,
+        session_id: str,
+        user_id: str = "cli",
+        kind: Optional[str] = None,
     ) -> str:
-        """Get existing session or create new one. Returns session_id."""
+        """Get existing session or create new one. Returns session_id.
+
+        `kind` (e.g. "chat") is stored in session metadata on creation so the
+        sidebar can label and icon the session correctly.
+        """
         row = await self._db.fetchone(
             "SELECT id FROM conversation_sessions WHERE id = ?",
             (session_id,)
         )
         if not row:
-            await self.create_conversation_session(session_id, user_id)
+            metadata = {"kind": kind} if kind else None
+            await self.create_conversation_session(session_id, user_id, metadata=metadata)
         return session_id
 
     async def add_conversation_turn(
@@ -1240,6 +1305,192 @@ class UnifiedKnowledgeStore:
             LIMIT ?
         """, (session_id, limit))
         return [dict(row) for row in reversed(rows)]
+
+    # ========== AGENT TRACE METHODS ==========
+
+    async def add_agent_trace(
+        self,
+        *,
+        span_id: str,
+        parent_span: Optional[str],
+        session_id: Optional[str],
+        job_id: Optional[str],
+        kind: str,
+        name: str,
+        status: str = "ok",
+        detail: Optional[str] = None,
+        duration_ms: Optional[int] = None,
+        tokens_in: Optional[int] = None,
+        tokens_out: Optional[int] = None,
+    ) -> None:
+        """Persist one completed trace span (see src/observability/tracer.py)."""
+        await self._db.execute(
+            """
+            INSERT INTO agent_traces
+                (span_id, parent_span, session_id, job_id, kind, name, status,
+                 detail, duration_ms, tokens_in, tokens_out, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                span_id, parent_span, session_id, job_id, kind, name, status,
+                detail, duration_ms, tokens_in, tokens_out, utcnow().isoformat(),
+            ),
+        )
+        await self._db.commit()
+
+    async def get_session_trace(
+        self, session_id: str, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        """All persisted spans for a session, oldest first (nest via parent_span)."""
+        rows = await self._db.fetchall(
+            "SELECT * FROM agent_traces WHERE session_id = ? ORDER BY id ASC LIMIT ?",
+            (session_id, limit),
+        )
+        return [dict(row) for row in rows]
+
+    # ========== OPPORTUNITY METHODS ==========
+
+    async def upsert_opportunity(self, opp: dict[str, Any]) -> None:
+        """Insert or update a proactive opportunity."""
+        now = utcnow().isoformat()
+        await self._db.execute(
+            """
+            INSERT INTO opportunities (id, title, description, relevance_score, source, url, created_at, metadata, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                description = excluded.description,
+                relevance_score = excluded.relevance_score
+            """,
+            (
+                opp["id"], opp["title"], opp.get("description"),
+                opp.get("relevance_score", 0.5), opp.get("source"), opp.get("url"),
+                opp.get("created_at", now),
+                json.dumps(opp.get("metadata")) if opp.get("metadata") else None,
+                opp.get("status", "new"),
+            ),
+        )
+        await self._db.commit()
+
+    async def get_opportunities(
+        self, status: Optional[str] = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List opportunities, optionally filtered by status, best first."""
+        if status:
+            rows = await self._db.fetchall(
+                "SELECT * FROM opportunities WHERE status = ? "
+                "ORDER BY relevance_score DESC, created_at DESC LIMIT ?",
+                (status, limit),
+            )
+        else:
+            rows = await self._db.fetchall(
+                "SELECT * FROM opportunities ORDER BY relevance_score DESC, created_at DESC LIMIT ?",
+                (limit,),
+            )
+        return [dict(r) for r in rows]
+
+    async def set_opportunity_status(self, opportunity_id: str, status: str) -> None:
+        """Mark an opportunity saved/dismissed/new."""
+        await self._db.execute(
+            "UPDATE opportunities SET status = ? WHERE id = ?", (status, opportunity_id)
+        )
+        await self._db.commit()
+
+    # ========== WORKER RUN METHODS ==========
+
+    async def start_worker_run(self, worker: str, job_id: Optional[str] = None) -> int:
+        """Record the start of a worker run; returns its row id."""
+        now = utcnow().isoformat()
+        await self._db.execute(
+            "INSERT INTO worker_runs (worker, status, job_id, started_at) VALUES (?, ?, ?, ?)",
+            (worker, "running", job_id, now),
+        )
+        await self._db.commit()
+        row = await self._db.fetchone(
+            "SELECT id FROM worker_runs WHERE worker = ? ORDER BY id DESC LIMIT 1", (worker,)
+        )
+        return row["id"] if row else 0
+
+    async def finish_worker_run(self, run_id: int, status: str, detail: Optional[str] = None) -> None:
+        """Record the completion of a worker run."""
+        await self._db.execute(
+            "UPDATE worker_runs SET status = ?, detail = ?, finished_at = ? WHERE id = ?",
+            (status, detail, utcnow().isoformat(), run_id),
+        )
+        await self._db.commit()
+
+    async def get_latest_worker_runs(self) -> list[dict[str, Any]]:
+        """Most recent run per worker (for the workers status panel)."""
+        rows = await self._db.fetchall(
+            """
+            SELECT w.* FROM worker_runs w
+            JOIN (SELECT worker, MAX(id) AS max_id FROM worker_runs GROUP BY worker) m
+              ON w.id = m.max_id
+            ORDER BY w.started_at DESC
+            """,
+        )
+        return [dict(r) for r in rows]
+
+    # ========== PERSISTENT MEMORY METHODS ==========
+
+    async def upsert_memory(
+        self,
+        scope: str,
+        content: str,
+        dedup_key: str,
+        source_session: Optional[str] = None,
+    ) -> None:
+        """Insert or refresh a memory entry (idempotent on scope+dedup_key)."""
+        now = utcnow().isoformat()
+        existing = await self._db.fetchone(
+            "SELECT id FROM agent_memory WHERE scope = ? AND dedup_key = ?",
+            (scope, dedup_key),
+        )
+        if existing:
+            await self._db.execute(
+                "UPDATE agent_memory SET content = ?, updated_at = ? WHERE id = ?",
+                (content, now, existing["id"]),
+            )
+        else:
+            await self._db.execute(
+                """
+                INSERT INTO agent_memory (scope, content, dedup_key, source_session, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (scope, content, dedup_key, source_session, now, now),
+            )
+        await self._db.commit()
+
+    async def get_memory(
+        self, scope: Optional[str] = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """List memory entries, optionally filtered by scope, newest first."""
+        if scope:
+            rows = await self._db.fetchall(
+                "SELECT * FROM agent_memory WHERE scope = ? ORDER BY updated_at DESC LIMIT ?",
+                (scope, limit),
+            )
+        else:
+            rows = await self._db.fetchall(
+                "SELECT * FROM agent_memory ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            )
+        return [dict(r) for r in rows]
+
+    async def search_memory(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        """Keyword recall over semantic memory content (LIKE-based; a vector
+        index is the eventual upgrade)."""
+        rows = await self._db.fetchall(
+            "SELECT * FROM agent_memory WHERE scope = 'semantic' AND content LIKE ? "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (f"%{query}%", limit),
+        )
+        return [dict(r) for r in rows]
+
+    async def delete_memory(self, memory_id: int) -> None:
+        """Forget a single memory entry."""
+        await self._db.execute("DELETE FROM agent_memory WHERE id = ?", (memory_id,))
+        await self._db.commit()
 
     async def get_session_info(self, session_id: str) -> Optional[dict[str, Any]]:
         """Get session metadata."""

@@ -57,10 +57,37 @@ async def lifespan(app: FastAPI):
     # Wire dependencies.
     logger.info("[3/3] Wiring API dependencies...")
     hub = EventHub()
+
+    # Background worker pool: proactive opportunities, daily digest, auto-research.
+    from ...workers.manager import WorkerManager, WorkerSpec
+
+    async def _opportunities_worker() -> str:
+        created = await engine.synthesize_opportunities()
+        return f"Synthesized {len(created)} opportunity(ies)."
+
+    async def _digest_worker() -> str:
+        digest = await engine.get_digest()
+        return digest.get("headline", "Digest generated.")
+
+    async def _auto_research_worker() -> str:
+        return await engine.auto_research_due_interests()
+
+    worker_manager = WorkerManager(
+        store=engine.store,
+        hub=hub,
+        workers={
+            "opportunities": WorkerSpec(_opportunities_worker, interval_seconds=6 * 3600),
+            "digest": WorkerSpec(_digest_worker, interval_seconds=24 * 3600),
+            "auto_research": WorkerSpec(_auto_research_worker, interval_seconds=3600),
+        },
+    )
+    worker_task = asyncio.create_task(worker_manager.run())
+
     set_dependencies(
         engine=engine,
         hub=hub,
         daemon=daemon,
+        workers=worker_manager,
         config=config,
         token=os.getenv("LOCAL_API_TOKEN") or None,
         user=os.getenv("LOCAL_API_USER", "local"),
@@ -78,10 +105,13 @@ async def lifespan(app: FastAPI):
         logger.info("Shutting down...")
         daemon.running = False
         daemon_task.cancel()
-        try:
-            await asyncio.wait_for(daemon_task, timeout=5.0)
-        except (asyncio.CancelledError, asyncio.TimeoutError):
-            pass
+        worker_manager.running = False
+        worker_task.cancel()
+        for task in (daemon_task, worker_task):
+            try:
+                await asyncio.wait_for(task, timeout=5.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
         try:
             await asyncio.wait_for(engine.shutdown(), timeout=5.0)
         except asyncio.TimeoutError:
